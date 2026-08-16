@@ -1922,7 +1922,8 @@ static void SpliceKit_installDragSpy(void) {
             for (NSUInteger wordIndex = 0; wordIndex < seg.words.count; wordIndex++) {
                 SpliceKitTranscriptWord *word = seg.words[wordIndex];
                 double titleStart = word.startTime;
-                double titleEnd = (wordIndex + 1 < seg.words.count) ? seg.words[wordIndex + 1].startTime : seg.endTime;
+                double titleEnd = (wordIndex + 1 < seg.words.count)
+                    ? seg.words[wordIndex + 1].startTime : seg.endTime;
                 double frameDuration = [self captionFrameDurationSeconds];
                 if (!isfinite(titleEnd) || titleEnd <= titleStart) {
                     titleEnd = titleStart + frameDuration;
@@ -3395,6 +3396,136 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     [self transcriptionFinishedWithWords:allWords];
 }
 
+// Render exactly the enabled source ranges represented by the timeline clips into
+// one audio asset. Placing each range at its real timeline position preserves cuts
+// and gaps, while avoiding the discarded pre/post-roll audio that caused Whisper
+// to emit clipped context words at synchronized-clip boundaries.
+- (NSURL *)continuousTimelineAudioForClipInfos:(NSArray<NSDictionary *> *)clipInfos
+                                         error:(NSString **)errorOut {
+    AVMutableComposition *composition = [AVMutableComposition composition];
+    NSUInteger insertedTrackRanges = 0;
+    double timelineDuration = 0;
+
+    for (NSDictionary *clipInfo in clipInfos) {
+        NSURL *mediaURL = clipInfo[@"mediaURL"];
+        if (![mediaURL isKindOfClass:[NSURL class]]) continue;
+
+        double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
+        double clipDuration = [clipInfo[@"duration"] doubleValue];
+        double wordTimeOffset = clipInfo[@"wordTimeOffset"]
+            ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
+        double trimStart = [clipInfo[@"trimStart"] doubleValue];
+        double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
+        double sourceStart = MAX(0, trimStart - mediaOrigin);
+        double requestedDuration = clipInfo[@"transcribeDuration"]
+            ? [clipInfo[@"transcribeDuration"] doubleValue]
+            : MAX(0, clipDuration - wordTimeOffset);
+        double destinationStart = timelineStart + wordTimeOffset;
+        timelineDuration = MAX(timelineDuration, timelineStart + clipDuration);
+
+        if (!isfinite(sourceStart) || !isfinite(requestedDuration) ||
+            !isfinite(destinationStart) || requestedDuration <= 0 || destinationStart < 0) {
+            SpliceKit_log(@"[Captions] Skipping invalid timeline audio range for %@",
+                          mediaURL.lastPathComponent);
+            continue;
+        }
+
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:mediaURL options:nil];
+        NSArray<AVAssetTrack *> *sourceTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (sourceTracks.count == 0) {
+            SpliceKit_log(@"[Captions] No audio track in %@; preserving its timeline gap",
+                          mediaURL.lastPathComponent);
+            continue;
+        }
+
+        double assetDuration = CMTimeGetSeconds(asset.duration);
+        double availableDuration = requestedDuration;
+        if (isfinite(assetDuration) && assetDuration > 0) {
+            availableDuration = MIN(availableDuration, MAX(0, assetDuration - sourceStart));
+        }
+        availableDuration = MIN(availableDuration, MAX(0, clipDuration - wordTimeOffset));
+        if (availableDuration <= 0) continue;
+
+        CMTimeRange sourceRange = CMTimeRangeMake(
+            CMTimeMakeWithSeconds(sourceStart, 60000),
+            CMTimeMakeWithSeconds(availableDuration, 60000));
+        CMTime destinationTime = CMTimeMakeWithSeconds(destinationStart, 60000);
+
+        // Use one composition track per source track so files containing several
+        // enabled audio streams are mixed together instead of one overwriting another.
+        for (AVAssetTrack *sourceTrack in sourceTracks) {
+            AVMutableCompositionTrack *destinationTrack = [composition
+                addMutableTrackWithMediaType:AVMediaTypeAudio
+                           preferredTrackID:kCMPersistentTrackID_Invalid];
+            NSError *insertError = nil;
+            if ([destinationTrack insertTimeRange:sourceRange
+                                          ofTrack:sourceTrack
+                                           atTime:destinationTime
+                                            error:&insertError]) {
+                insertedTrackRanges++;
+            } else {
+                [composition removeTrack:destinationTrack];
+                SpliceKit_log(@"[Captions] Could not place %@ audio on timeline: %@",
+                              mediaURL.lastPathComponent,
+                              insertError.localizedDescription ?: @"unknown insertion error");
+            }
+        }
+    }
+
+    if (insertedTrackRanges == 0) {
+        if (errorOut) *errorOut = @"Could not assemble any enabled timeline audio for transcription.";
+        return nil;
+    }
+
+    // Keep trailing timeline silence if the final visible clip has no audio.
+    CMTime desiredDuration = CMTimeMakeWithSeconds(timelineDuration, 60000);
+    if (CMTIME_IS_NUMERIC(desiredDuration) &&
+        CMTimeCompare(composition.duration, desiredDuration) < 0) {
+        [composition insertEmptyTimeRange:CMTimeRangeMake(
+            composition.duration, CMTimeSubtract(desiredDuration, composition.duration))];
+    }
+
+    NSString *filename = [NSString stringWithFormat:@"splicekit-caption-timeline-%@.m4a",
+                          NSUUID.UUID.UUIDString];
+    NSURL *outputURL = [NSURL fileURLWithPath:
+        [NSTemporaryDirectory() stringByAppendingPathComponent:filename]];
+    AVAssetExportSession *exporter = [[AVAssetExportSession alloc]
+        initWithAsset:composition presetName:AVAssetExportPresetAppleM4A];
+    if (!exporter) {
+        if (errorOut) *errorOut = @"Could not initialize the exact-timeline audio exporter.";
+        return nil;
+    }
+    exporter.outputURL = outputURL;
+    exporter.outputFileType = AVFileTypeAppleM4A;
+    exporter.shouldOptimizeForNetworkUse = NO;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [exporter exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    NSTimeInterval timeout = MIN(MAX(120.0, timelineDuration * 2.0 + 60.0), 1800.0);
+    long waitResult = dispatch_semaphore_wait(sem,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    if (waitResult != 0) {
+        [exporter cancelExport];
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        if (errorOut) *errorOut = @"Timed out assembling exact timeline audio for transcription.";
+        return nil;
+    }
+    if (exporter.status != AVAssetExportSessionStatusCompleted) {
+        NSString *detail = exporter.error.localizedDescription ?: @"unsupported timeline audio";
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        if (errorOut) *errorOut = [NSString stringWithFormat:
+            @"Could not assemble exact timeline audio: %@", detail];
+        return nil;
+    }
+
+    SpliceKit_log(@"[Captions] Assembled %lu exact timeline audio ranges into %@ (%.3fs)",
+                  (unsigned long)insertedTrackRanges, outputURL.lastPathComponent,
+                  timelineDuration);
+    return outputURL;
+}
+
 - (void)performCaptionTranscription {
     NSString *engineID = [self currentEngineID];
 
@@ -3525,36 +3656,64 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
         }
     });
 
-    // Build batch manifest — one entry PER CLIP with its exact source range.
-    // The transcriber decodes only [start, start+duration] and returns word
-    // timestamps relative to the clip start, so we never reassemble by source
-    // timestamp. This avoids dropping words when Whisper's full-file word
-    // timestamps drift across a clip boundary (results[i] maps to clip[i]).
-    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_caption_batch.json"];
+    // Whisper needs linguistic context across synchronized edits, but source
+    // pre/post-roll is not part of the edited program. Assemble the exact audible
+    // timeline once and decode it continuously so model timestamps are already
+    // timeline-relative. Other engines retain the established per-clip batch path.
+    BOOL usesContinuousTimelineAudio = [engineID hasPrefix:@"whisper"];
+    NSString *manifestName = [NSString stringWithFormat:@"splicekit_caption_batch_%@.json",
+                              NSUUID.UUID.UUIDString];
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:manifestName];
     NSMutableArray *manifestEntries = [NSMutableArray arrayWithCapacity:transcribableClips.count];
-    for (NSDictionary *clipInfo in transcribableClips) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        double trimStart = [clipInfo[@"trimStart"] doubleValue];
-        double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-        double clipDuration = [clipInfo[@"duration"] doubleValue];
-        double transcribeDuration = clipInfo[@"transcribeDuration"]
-            ? [clipInfo[@"transcribeDuration"] doubleValue] : clipDuration;
-        double fileRelativeTrimStart = trimStart - mediaOrigin;
-        if (fileRelativeTrimStart < 0) fileRelativeTrimStart = 0;
-        if (transcribeDuration <= 0) transcribeDuration = MIN(clipDuration, 0.05);
-        [manifestEntries addObject:@{
-            @"file": mediaURL.path,
-            @"start": @(fileRelativeTrimStart),
-            @"duration": @(transcribeDuration),
-        }];
+    NSURL *continuousTimelineAudioURL = nil;
+    if (usesContinuousTimelineAudio) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.statusLabel.stringValue = [NSString stringWithFormat:
+                @"Preparing exact timeline audio for %@...", engineLabel];
+        });
+        NSString *assemblyError = nil;
+        continuousTimelineAudioURL = [self continuousTimelineAudioForClipInfos:transcribableClips
+                                                                          error:&assemblyError];
+        if (!continuousTimelineAudioURL) {
+            [self transcriptionFailedWithError:assemblyError ?: @"Could not prepare timeline audio for transcription."];
+            return;
+        }
+        [manifestEntries addObject:@{@"file": continuousTimelineAudioURL.path}];
+    } else {
+        for (NSDictionary *clipInfo in transcribableClips) {
+            NSURL *mediaURL = clipInfo[@"mediaURL"];
+            double trimStart = [clipInfo[@"trimStart"] doubleValue];
+            double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
+            double clipDuration = [clipInfo[@"duration"] doubleValue];
+            double transcribeDuration = clipInfo[@"transcribeDuration"]
+                ? [clipInfo[@"transcribeDuration"] doubleValue] : clipDuration;
+            double fileRelativeTrimStart = MAX(0, trimStart - mediaOrigin);
+            if (transcribeDuration <= 0) transcribeDuration = MIN(clipDuration, 0.05);
+            [manifestEntries addObject:@{
+                @"file": mediaURL.path,
+                @"start": @(fileRelativeTrimStart),
+                @"duration": @(transcribeDuration),
+            }];
+        }
     }
     NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifestEntries options:0 error:nil];
-    [manifestData writeToFile:manifestPath atomically:YES];
+    if (![manifestData writeToFile:manifestPath atomically:YES]) {
+        if (continuousTimelineAudioURL) {
+            [[NSFileManager defaultManager] removeItemAtURL:continuousTimelineAudioURL error:nil];
+        }
+        [self transcriptionFailedWithError:@"Could not create the caption transcription request."];
+        return;
+    }
     SpliceKitTranscriptDiag_logBatchManifest(manifestEntries);
 
     NSUInteger uniqueFileCount = [[NSSet setWithArray:[manifestEntries valueForKey:@"file"]] count];
-    SpliceKit_log(@"[Captions] %@ batch: %lu clips (per-clip ranges), %lu unique source files",
-        engineLabel, (unsigned long)transcribableClips.count, (unsigned long)uniqueFileCount);
+    if (usesContinuousTimelineAudio) {
+        SpliceKit_log(@"[Captions] %@ batch: one exact timeline audio stream from %lu clips",
+            engineLabel, (unsigned long)transcribableClips.count);
+    } else {
+        SpliceKit_log(@"[Captions] %@ batch: %lu clips (per-clip ranges), %lu unique source files",
+            engineLabel, (unsigned long)transcribableClips.count, (unsigned long)uniqueFileCount);
+    }
 
     // Whisper engines use a persistent warm helper so the CoreML model is
     // loaded/specialized once per session instead of on every transcription.
@@ -3575,6 +3734,9 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
                 });
             }, &serveErr);
         [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
+        if (continuousTimelineAudioURL) {
+            [[NSFileManager defaultManager] removeItemAtURL:continuousTimelineAudioURL error:nil];
+        }
         if (!stdoutData) {
             [self transcriptionFailedWithError:serveErr ?: [NSString stringWithFormat:@"%@ transcription failed. Check log for details.", engineLabel]];
             return;
@@ -3724,88 +3886,149 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
         return;
     }
 
-    // Map results back to clips BY INDEX. Each manifest entry was one clip, and
-    // both transcribers emit exactly one result per entry in order, so
-    // batchResults[i] corresponds to transcribableClips[i]. Word timestamps are
-    // already clip-relative (the transcriber decoded only the clip's range), so
-    // mapping is a simple offset by the clip's timeline start — no source-time
-    // window filtering, which is what previously dropped words on timestamp drift.
     SpliceKitTranscriptDiag_logParsedResults(batchResults);
-
-    if (batchResults.count != transcribableClips.count) {
-        SpliceKit_log(@"[Captions] WARNING: result count %lu != clip count %lu; "
-            @"falling back to (file,start) matching",
-            (unsigned long)batchResults.count, (unsigned long)transcribableClips.count);
-    }
-
-    // Index results by (file|start) as a fallback for count mismatches.
-    NSMutableDictionary<NSString *, NSArray *> *resultsByKey = [NSMutableDictionary dictionary];
-    for (NSDictionary *result in batchResults) {
-        NSString *file = result[@"file"];
-        NSArray *words = result[@"words"];
-        if (file && [words isKindOfClass:[NSArray class]]) {
-            double start = [result[@"start"] doubleValue];
-            resultsByKey[[NSString stringWithFormat:@"%@|%.3f", file, start]] = words;
-        }
-    }
-
     NSMutableArray<SpliceKitTranscriptWord *> *allWords = [NSMutableArray array];
-    for (NSUInteger i = 0; i < transcribableClips.count; i++) {
-        NSDictionary *clipInfo = transcribableClips[i];
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
-        double trimStart = [clipInfo[@"trimStart"] doubleValue];
-        double clipDuration = [clipInfo[@"duration"] doubleValue];
-        double wordTimeOffset = clipInfo[@"wordTimeOffset"] ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
-        double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-        NSString *clipHandle = clipInfo[@"handle"];
-        double fileRelativeTrimStart = trimStart - mediaOrigin;
-        if (fileRelativeTrimStart < 0) fileRelativeTrimStart = 0;
-
-        // Prefer positional match (results[i] == clip[i]); fall back to key match.
-        NSArray *wordDicts = nil;
-        if (i < batchResults.count && [batchResults[i][@"words"] isKindOfClass:[NSArray class]]) {
-            wordDicts = batchResults[i][@"words"];
-        } else {
-            wordDicts = resultsByKey[[NSString stringWithFormat:@"%@|%.3f", mediaURL.path, fileRelativeTrimStart]];
-        }
+    if (usesContinuousTimelineAudio) {
+        // The single rendered asset starts at timeline zero, so Whisper timestamps
+        // are already final. Clip ownership is attached only as editing metadata;
+        // it must never clamp or otherwise alter the model's continuous timing.
+        NSArray *wordDicts = (batchResults.count > 0 &&
+            [batchResults[0][@"words"] isKindOfClass:[NSArray class]])
+            ? batchResults[0][@"words"] : nil;
         if (!wordDicts) {
-            SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
-                @[], trimStart, mediaOrigin, clipDuration, 0);
-            continue;
+            [self transcriptionFailedWithError:[NSString stringWithFormat:
+                @"%@ returned no words for the assembled timeline audio.", engineLabel]];
+            return;
         }
 
-        NSUInteger wordsAddedForClip = 0;
+        double timelineDuration = 0;
+        for (NSDictionary *clipInfo in transcribableClips) {
+            timelineDuration = MAX(timelineDuration,
+                [clipInfo[@"timelineStart"] doubleValue] + [clipInfo[@"duration"] doubleValue]);
+        }
+        NSUInteger boundarySpanningWords = 0;
         for (NSDictionary *wd in wordDicts) {
-            NSString *text = wd[@"word"];
-            double startTime = [wd[@"startTime"] doubleValue];   // clip-relative
-            double endTime = [wd[@"endTime"] doubleValue];
-            double confidence = [wd[@"confidence"] doubleValue];
+            double decodedStart = [wd[@"startTime"] doubleValue];
+            double decodedEnd = [wd[@"endTime"] doubleValue];
+            if (!isfinite(decodedStart) || decodedEnd <= 0 || decodedStart >= timelineDuration) continue;
+            if (!isfinite(decodedEnd) || decodedEnd <= decodedStart) {
+                decodedEnd = decodedStart + [self captionFrameDurationSeconds];
+            }
+            double wordStart = MAX(0, decodedStart);
+            double wordEnd = MIN(timelineDuration, decodedEnd);
+            if (wordEnd <= wordStart) continue;
 
-            // Clamp to the clip so a word that slightly overruns the range edge
-            // (Whisper can append trailing punctuation past the cut) stays inside.
-            if (startTime < 0) startTime = 0;
-            if (startTime + wordTimeOffset >= clipDuration) continue;
-            double dur = endTime - startTime;
-            if (dur <= 0) dur = 1.0 / 30.0;
-            dur = MIN(dur, clipDuration - wordTimeOffset - startTime);
+            NSDictionary *owner = nil;
+            double ownerOverlap = 0;
+            NSUInteger overlappingClipCount = 0;
+            for (NSDictionary *clipInfo in transcribableClips) {
+                double clipStart = [clipInfo[@"timelineStart"] doubleValue];
+                double clipDuration = [clipInfo[@"duration"] doubleValue];
+                double wordTimeOffset = clipInfo[@"wordTimeOffset"]
+                    ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
+                double audibleDuration = clipInfo[@"transcribeDuration"]
+                    ? [clipInfo[@"transcribeDuration"] doubleValue]
+                    : MAX(0, clipDuration - wordTimeOffset);
+                double audibleStart = clipStart + wordTimeOffset;
+                double audibleEnd = MIN(clipStart + clipDuration, audibleStart + audibleDuration);
+                double overlap = MIN(wordEnd, audibleEnd) - MAX(wordStart, audibleStart);
+                if (overlap > 0) {
+                    overlappingClipCount++;
+                    if (overlap > ownerOverlap) {
+                        ownerOverlap = overlap;
+                        owner = clipInfo;
+                    }
+                }
+            }
+            if (overlappingClipCount > 1) boundarySpanningWords++;
 
             SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-            word.text = text;
-            word.startTime = timelineStart + wordTimeOffset + startTime;
-            word.duration = dur;
-            word.endTime = word.startTime + word.duration;
-            word.confidence = confidence;
-            word.clipHandle = clipHandle;
-            word.clipTimelineStart = timelineStart;
-            word.sourceMediaOffset = trimStart;
-            word.sourceMediaTime = fileRelativeTrimStart + startTime + mediaOrigin;
-            word.sourceMediaPath = mediaURL.path;
+            word.text = wd[@"word"] ?: @"";
+            word.startTime = wordStart;
+            word.endTime = wordEnd;
+            word.duration = wordEnd - wordStart;
+            word.confidence = [wd[@"confidence"] doubleValue];
+            if (owner) {
+                double clipStart = [owner[@"timelineStart"] doubleValue];
+                double wordTimeOffset = owner[@"wordTimeOffset"]
+                    ? [owner[@"wordTimeOffset"] doubleValue] : 0;
+                double relativeStart = MAX(0, wordStart - (clipStart + wordTimeOffset));
+                double trimStart = [owner[@"trimStart"] doubleValue];
+                word.clipHandle = owner[@"handle"];
+                word.clipTimelineStart = clipStart;
+                word.sourceMediaOffset = trimStart;
+                word.sourceMediaTime = trimStart + relativeStart;
+                word.sourceMediaPath = [owner[@"mediaURL"] path];
+            }
             [allWords addObject:word];
-            wordsAddedForClip++;
         }
-        SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
-            wordDicts, trimStart, mediaOrigin, clipDuration, wordsAddedForClip);
+        SpliceKit_log(@"[Captions] Continuous timeline mapping kept %lu words (%lu span edit boundaries)",
+                      (unsigned long)allWords.count, (unsigned long)boundarySpanningWords);
+    } else {
+        // Non-Whisper engines still return one exact, clip-relative result per
+        // manifest entry. Preserve their existing mapping behavior.
+        if (batchResults.count != transcribableClips.count) {
+            SpliceKit_log(@"[Captions] WARNING: result count %lu != clip count %lu; "
+                @"falling back to (file,start) matching",
+                (unsigned long)batchResults.count, (unsigned long)transcribableClips.count);
+        }
+        NSMutableDictionary<NSString *, NSArray *> *resultsByKey = [NSMutableDictionary dictionary];
+        for (NSDictionary *result in batchResults) {
+            NSString *file = result[@"file"];
+            NSArray *words = result[@"words"];
+            if (file && [words isKindOfClass:[NSArray class]]) {
+                resultsByKey[[NSString stringWithFormat:@"%@|%.3f", file,
+                    [result[@"start"] doubleValue]]] = words;
+            }
+        }
+
+        for (NSUInteger i = 0; i < transcribableClips.count; i++) {
+            NSDictionary *clipInfo = transcribableClips[i];
+            NSURL *mediaURL = clipInfo[@"mediaURL"];
+            double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
+            double trimStart = [clipInfo[@"trimStart"] doubleValue];
+            double clipDuration = [clipInfo[@"duration"] doubleValue];
+            double wordTimeOffset = clipInfo[@"wordTimeOffset"]
+                ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
+            double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
+            double fileRelativeTrimStart = MAX(0, trimStart - mediaOrigin);
+            NSArray *wordDicts = (i < batchResults.count &&
+                [batchResults[i][@"words"] isKindOfClass:[NSArray class]])
+                ? batchResults[i][@"words"]
+                : resultsByKey[[NSString stringWithFormat:@"%@|%.3f",
+                    mediaURL.path, fileRelativeTrimStart]];
+            if (!wordDicts) continue;
+
+            NSUInteger wordsAddedForClip = 0;
+            for (NSDictionary *wd in wordDicts) {
+                double startTime = [wd[@"startTime"] doubleValue];
+                double endTime = [wd[@"endTime"] doubleValue];
+                if (!isfinite(startTime)) continue;
+                if (startTime < 0) startTime = 0;
+                if (startTime + wordTimeOffset >= clipDuration) continue;
+                if (!isfinite(endTime) || endTime <= startTime) {
+                    endTime = startTime + [self captionFrameDurationSeconds];
+                }
+                endTime = MIN(endTime, clipDuration - wordTimeOffset);
+                if (endTime <= startTime) continue;
+
+                SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                word.text = wd[@"word"] ?: @"";
+                word.startTime = timelineStart + wordTimeOffset + startTime;
+                word.endTime = timelineStart + wordTimeOffset + endTime;
+                word.duration = word.endTime - word.startTime;
+                word.confidence = [wd[@"confidence"] doubleValue];
+                word.clipHandle = clipInfo[@"handle"];
+                word.clipTimelineStart = timelineStart;
+                word.sourceMediaOffset = trimStart;
+                word.sourceMediaTime = trimStart + startTime;
+                word.sourceMediaPath = mediaURL.path;
+                [allWords addObject:word];
+                wordsAddedForClip++;
+            }
+            SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
+                wordDicts, trimStart, mediaOrigin, clipDuration, wordsAddedForClip);
+        }
     }
 
     SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
