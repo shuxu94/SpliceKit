@@ -38,6 +38,23 @@ struct BatchEntry {
     let file: String
     let start: Double?
     let duration: Double?
+    let startSample: Int64?
+    let sampleCount: Int64?
+    let sampleRate: Double?
+
+    var effectiveStart: Double? {
+        if let startSample, let sampleRate, sampleRate > 0 {
+            return Double(startSample) / sampleRate
+        }
+        return start
+    }
+
+    var effectiveDuration: Double? {
+        if let sampleCount, let sampleRate, sampleRate > 0 {
+            return Double(sampleCount) / sampleRate
+        }
+        return duration
+    }
 }
 
 // Parse one manifest entry into a BatchEntry, reading optional start/duration.
@@ -45,7 +62,12 @@ func parseBatchEntry(_ entry: [String: Any]) -> BatchEntry? {
     guard let file = entry["file"] as? String else { return nil }
     let start = (entry["start"] as? NSNumber)?.doubleValue
     let duration = (entry["duration"] as? NSNumber)?.doubleValue
-    return BatchEntry(file: file, start: start, duration: duration)
+    let startSample = (entry["startSample"] as? NSNumber)?.int64Value
+    let sampleCount = (entry["sampleCount"] as? NSNumber)?.int64Value
+    let sampleRate = (entry["sampleRate"] as? NSNumber)?.doubleValue
+    return BatchEntry(file: file, start: start, duration: duration,
+                      startSample: startSample, sampleCount: sampleCount,
+                      sampleRate: sampleRate)
 }
 
 let args = CommandLine.arguments
@@ -105,7 +127,8 @@ if batchMode {
     guard FileManager.default.fileExists(atPath: audioPath) else {
         printError("File not found: \(audioPath)"); exit(1)
     }
-    batchEntries.append(BatchEntry(file: audioPath, start: nil, duration: nil))
+    batchEntries.append(BatchEntry(file: audioPath, start: nil, duration: nil,
+                                   startSample: nil, sampleCount: nil, sampleRate: nil))
 }
 
 // Models live under ~/Library/Application Support/SpliceKit/Models/whisper/
@@ -180,7 +203,9 @@ enum AudioDecodeError: Error, LocalizedError {
 // which rejects video containers with kAudioFileUnsupportedFileTypeError ('typ?',
 // 1954115647). AVAssetReader decodes them the same way Parakeet/FluidAudio does, so
 // any clip that transcribes under Parakeet also works here.
-func decodeAudioTo16kMono(path: String, start: Double? = nil, duration: Double? = nil) async throws -> [Float] {
+func decodeAudioTo16kMono(path: String, start: Double? = nil, duration: Double? = nil,
+                          startSample: Int64? = nil, sampleCount: Int64? = nil,
+                          sampleRate: Double? = nil) async throws -> [Float] {
     let asset = AVURLAsset(url: URL(fileURLWithPath: path))
 
     let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -196,9 +221,16 @@ func decodeAudioTo16kMono(path: String, start: Double? = nil, duration: Double? 
     // Restrict decoding to [start, start+duration] for per-clip transcription.
     // The collected samples become a 0-based [Float] window, so model word
     // timestamps come out relative to the clip start.
-    if let start = start, start >= 0, let duration = duration, duration > 0 {
-        let t0 = CMTimeMakeWithSeconds(start, preferredTimescale: 600)
-        let dur = CMTimeMakeWithSeconds(duration, preferredTimescale: 600)
+    if let startSample, startSample >= 0,
+       let sampleCount, sampleCount > 0,
+       let sampleRate, sampleRate > 0, sampleRate <= Double(Int32.max) {
+        let timescale = Int32(sampleRate.rounded())
+        let t0 = CMTime(value: startSample, timescale: timescale)
+        let dur = CMTime(value: sampleCount, timescale: timescale)
+        reader.timeRange = CMTimeRange(start: t0, duration: dur)
+    } else if let start = start, start >= 0, let duration = duration, duration > 0 {
+        let t0 = CMTimeMakeWithSeconds(start, preferredTimescale: 60000)
+        let dur = CMTimeMakeWithSeconds(duration, preferredTimescale: 60000)
         reader.timeRange = CMTimeRange(start: t0, duration: dur)
     }
 
@@ -441,21 +473,33 @@ Task {
                         let pct = 0.05 + 0.9 * Double(idx) / total
                         reportProgress(pct, "Transcribing \(idx + 1)/\(entries.count): \((entry.file as NSString).lastPathComponent)...")
                     }
-                    let startEcho = entry.start ?? -1
+                    let startEcho = entry.effectiveStart ?? -1
+                    let startSampleEcho = entry.startSample ?? -1
                     guard FileManager.default.fileExists(atPath: entry.file) else {
-                        results.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": "File not found"])
+                        results.append(["file": entry.file, "start": startEcho,
+                                        "startSample": startSampleEcho,
+                                        "words": [] as [Any], "error": "File not found"])
                         continue
                     }
                     do {
-                        let samples = try await decodeAudioTo16kMono(path: entry.file, start: entry.start, duration: entry.duration)
+                        let samples = try await decodeAudioTo16kMono(
+                            path: entry.file, start: entry.start, duration: entry.duration,
+                            startSample: entry.startSample, sampleCount: entry.sampleCount,
+                            sampleRate: entry.sampleRate)
                         if samples.isEmpty {
-                            results.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": "No audio samples"])
+                            results.append(["file": entry.file, "start": startEcho,
+                                            "startSample": startSampleEcho,
+                                            "words": [] as [Any], "error": "No audio samples"])
                             continue
                         }
                         let r: [TranscriptionResult] = try await whisper.transcribe(audioArray: samples, decodeOptions: sharedOptions)
-                        results.append(["file": entry.file, "start": startEcho, "words": extractWords(from: r)])
+                        results.append(["file": entry.file, "start": startEcho,
+                                        "startSample": startSampleEcho,
+                                        "words": extractWords(from: r)])
                     } catch {
-                        results.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": error.localizedDescription])
+                        results.append(["file": entry.file, "start": startEcho,
+                                        "startSample": startSampleEcho,
+                                        "words": [] as [Any], "error": error.localizedDescription])
                     }
                 }
 
@@ -488,11 +532,14 @@ Task {
         var allResults: [[String: Any]] = []
 
         for (index, entry) in batchEntries.enumerated() {
-            let startEcho = entry.start ?? -1
+            let startEcho = entry.effectiveStart ?? -1
+            let startSampleEcho = entry.startSample ?? -1
             guard FileManager.default.fileExists(atPath: entry.file) else {
                 printError("File not found: \(entry.file)")
                 if batchMode {
-                    allResults.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": "File not found"])
+                    allResults.append(["file": entry.file, "start": startEcho,
+                                       "startSample": startSampleEcho,
+                                       "words": [] as [Any], "error": "File not found"])
                 }
                 continue
             }
@@ -508,25 +555,33 @@ Task {
                 // Decode through AVAssetReader instead of letting WhisperKit open the
                 // file with AVAudioFile — the latter fails on video containers with
                 // 'typ?' (kAudioFileUnsupportedFileTypeError). Hand it raw 16 kHz samples.
-                let samples = try await decodeAudioTo16kMono(path: entry.file, start: entry.start, duration: entry.duration)
+                let samples = try await decodeAudioTo16kMono(
+                    path: entry.file, start: entry.start, duration: entry.duration,
+                    startSample: entry.startSample, sampleCount: entry.sampleCount,
+                    sampleRate: entry.sampleRate)
                 if samples.isEmpty {
                     printError("No audio samples decoded from \(entry.file) (silent or no audio track)")
                     if batchMode {
-                        allResults.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": "No audio samples"])
+                        allResults.append(["file": entry.file, "start": startEcho,
+                                           "startSample": startSampleEcho,
+                                           "words": [] as [Any], "error": "No audio samples"])
                     }
                     continue
                 }
                 let results: [TranscriptionResult] = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
                 let words = extractWords(from: results)
                 if batchMode {
-                    allResults.append(["file": entry.file, "start": startEcho, "words": words])
+                    allResults.append(["file": entry.file, "start": startEcho,
+                                       "startSample": startSampleEcho, "words": words])
                 } else {
                     allResults = words
                 }
             } catch {
                 printError("Transcription failed for \(entry.file): \(error.localizedDescription)")
                 if batchMode {
-                    allResults.append(["file": entry.file, "start": startEcho, "words": [] as [Any], "error": error.localizedDescription])
+                    allResults.append(["file": entry.file, "start": startEcho,
+                                       "startSample": startSampleEcho,
+                                       "words": [] as [Any], "error": error.localizedDescription])
                 } else {
                     throw error
                 }

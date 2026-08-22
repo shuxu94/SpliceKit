@@ -130,6 +130,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 
 // Transcription
 - (void)transcribeTimeline;
+- (NSDictionary *)renderTimelineAudioMixForDiagnostics;
 - (BOOL)setTranscriptionEngine:(NSString *)engineID;
 - (NSString *)transcriptionEngine;
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;

@@ -6098,6 +6098,8 @@ static IMP sOrigShowSharePanel = NULL;
 static NSInteger sBatchExportPendingCount = 0; // tracks async exports still running
 static SpliceKit_CMTime sBatchExportClipStart;
 static SpliceKit_CMTime sBatchExportClipEnd;
+static NSString *sBatchExportSetupError = nil;
+static BOOL sBatchExportInterceptedSharePanel = NO;
 
 // Swizzle NSWorkspace openURL: to suppress auto-open of exported files
 static IMP sOrigOpenURL = NULL;
@@ -6177,6 +6179,7 @@ static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id 
         }
         return;
     }
+    sBatchExportInterceptedSharePanel = YES;
 
     SpliceKit_log(@"[BatchExport] Swizzled showSharePanel called with %@ sources, dest=%@",
         sources ? @([(NSArray *)sources count]) : @"nil", NSStringFromClass([dest class]));
@@ -6249,6 +6252,8 @@ static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id 
             id panelError = rawError ? (__bridge id)rawError : nil;
             SpliceKit_log(@"[BatchExport] Panel creation failed: %@",
                 panelError ? ((id (*)(id, SEL))objc_msgSend)(panelError, @selector(localizedDescription)) : @"nil");
+            sBatchExportSetupError = panelError && [panelError respondsToSelector:@selector(localizedDescription)]
+                ? [panelError localizedDescription] : @"FCP could not create a silent share panel.";
             return;
         }
 
@@ -6271,6 +6276,7 @@ static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id 
 
         if (!batches || batches.count == 0) {
             SpliceKit_log(@"[BatchExport] No batches from panel");
+            sBatchExportSetupError = @"FCP created no silent share batches.";
             return;
         }
 
@@ -6301,10 +6307,85 @@ static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id 
             SpliceKit_log(@"[BatchExport] Queued successfully!");
         } else {
             SpliceKit_log(@"[BatchExport] Exporter doesn't respond to queueShareOperationsForBatches:");
+            sBatchExportSetupError = @"FCP's exporter cannot queue silent share batches.";
         }
     } @catch (NSException *e) {
         SpliceKit_log(@"[BatchExport] Exception in swizzled showSharePanel: %@", e.reason);
+        sBatchExportSetupError = [NSString stringWithFormat:@"Silent share setup failed: %@",
+                                  e.reason ?: e.name];
     }
+}
+
+// Run FFSequenceExporter's real share entry point while intercepting only the
+// modal panel step. shareToDestination: performs FCP's required conversion from
+// FigTimeRangeAndObject selections to CK/media-server share sources; constructing
+// FFSharePanel directly from the Fig wrappers raises -mediaServerProperties.
+BOOL SpliceKit_queueSequenceExporterSilently(id exporter,
+                                             id destination,
+                                             NSURL *folderURL,
+                                             NSString *fileName,
+                                             NSString **errorOut) {
+    if (!exporter || !destination || !folderURL || fileName.length == 0) {
+        if (errorOut) *errorOut = @"Silent share requires an exporter, destination, folder, and filename.";
+        return NO;
+    }
+    if (sBatchExportActive) {
+        if (errorOut) *errorOut = @"Another silent share operation is already being prepared.";
+        return NO;
+    }
+
+    Class exporterClass = objc_getClass("FFSequenceExporter");
+    SEL panelSel = NSSelectorFromString(@"showSharePanelWithSources:destination:destinationURL:parentWindow:");
+    Method panelMethod = exporterClass ? class_getInstanceMethod(exporterClass, panelSel) : NULL;
+    if (!panelMethod) {
+        if (errorOut) *errorOut = @"FCP's share-panel interception point is unavailable.";
+        return NO;
+    }
+
+    IMP priorImplementation = method_getImplementation(panelMethod);
+    if (priorImplementation == (IMP)SpliceKit_swizzled_showSharePanel) {
+        if (errorOut) *errorOut = @"FCP's silent share interception is already installed.";
+        return NO;
+    }
+
+    sOrigShowSharePanel = priorImplementation;
+    sBatchExportActive = YES;
+    sBatchExportFolderURL = folderURL;
+    sBatchExportFileName = [fileName copy];
+    sBatchExportPendingCount = 1;
+    sBatchExportClipStart = (SpliceKit_CMTime){0, 1, 0, 0};
+    sBatchExportClipEnd = (SpliceKit_CMTime){0, 1, 0, 0};
+    sBatchExportSetupError = nil;
+    sBatchExportInterceptedSharePanel = NO;
+    method_setImplementation(panelMethod, (IMP)SpliceKit_swizzled_showSharePanel);
+
+    @try {
+        SEL shareSel = NSSelectorFromString(@"shareToDestination:parentWindow:");
+        if (![exporter respondsToSelector:shareSel]) {
+            sBatchExportSetupError = @"FCP's sequence exporter cannot start a share operation.";
+        } else {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(
+                exporter, shareSel, destination, nil);
+        }
+    } @catch (NSException *exception) {
+        sBatchExportSetupError = [NSString stringWithFormat:@"FCP share conversion failed: %@",
+                                  exception.reason ?: exception.name];
+    } @finally {
+        method_setImplementation(panelMethod, priorImplementation);
+        sBatchExportActive = NO;
+        sBatchExportFileName = nil;
+        sBatchExportFolderURL = nil;
+        sBatchExportPendingCount = 0;
+    }
+
+    if (!sBatchExportSetupError && !sBatchExportInterceptedSharePanel) {
+        sBatchExportSetupError = @"FCP did not synchronously produce converted share sources.";
+    }
+    if (sBatchExportSetupError) {
+        if (errorOut) *errorOut = sBatchExportSetupError;
+        return NO;
+    }
+    return YES;
 }
 
 // Unused - kept for reference
@@ -6962,6 +7043,10 @@ static NSDictionary *SpliceKit_handleCaptionsClose(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleCaptionsGetState(NSDictionary *params) {
     return [[SpliceKitCaptionPanel sharedPanel] getState] ?: @{@"status": @"idle"};
+}
+
+static NSDictionary *SpliceKit_handleCaptionsRenderAudioMix(NSDictionary *params) {
+    return [[SpliceKitCaptionPanel sharedPanel] renderTimelineAudioMixForDiagnostics];
 }
 
 static NSDictionary *SpliceKit_handleCaptionsSetEngine(NSDictionary *params) {
@@ -27852,6 +27937,8 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         result = SpliceKit_handleCaptionsClose(params);
     } else if ([method isEqualToString:@"captions.getState"]) {
         result = SpliceKit_handleCaptionsGetState(params);
+    } else if ([method isEqualToString:@"captions.renderAudioMix"]) {
+        result = SpliceKit_handleCaptionsRenderAudioMix(params);
     } else if ([method isEqualToString:@"captions.setEngine"]) {
         result = SpliceKit_handleCaptionsSetEngine(params);
     } else if ([method isEqualToString:@"captions.getStyles"]) {

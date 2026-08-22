@@ -22,6 +22,8 @@
 #import <math.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dlfcn.h>
 
@@ -33,6 +35,12 @@
 #endif
 
 NSNotificationName const SpliceKitCaptionDidGenerateNotification = @"SpliceKitCaptionDidGenerate";
+
+extern BOOL SpliceKit_queueSequenceExporterSilently(id exporter,
+                                                     id destination,
+                                                     NSURL *folderURL,
+                                                     NSString *fileName,
+                                                     NSString **errorOut);
 
 // FCP does not necessarily load Speech.framework before SpliceKit. Resolve the
 // classes dynamically so the social captions channel can use Apple Speech
@@ -100,6 +108,159 @@ typedef struct {
 
 static double SpliceKitCaption_CMTimeToSeconds(SpliceKitCaption_CMTime t) {
     return (t.timescale > 0) ? (double)t.value / t.timescale : 0;
+}
+
+static BOOL SpliceKitCaption_CMTimesEqual(SpliceKitCaption_CMTime a,
+                                         SpliceKitCaption_CMTime b) {
+    if (a.timescale <= 0 || b.timescale <= 0) return NO;
+    return a.epoch == b.epoch &&
+        (__int128)a.value * b.timescale == (__int128)b.value * a.timescale;
+}
+
+// Resolve the program duration from the active sequence without assuming that
+// every FCP editor configuration advertises -duration on the same object. Some
+// timeline presentations expose the authoritative duration on the sequence,
+// others on its primary collection. The final fallback derives the latest
+// effective spine end while preserving the item's native timebase.
+static SpliceKitCaption_CMTime SpliceKitCaption_programDurationForSequence(id sequence,
+                                                                           NSString **sourceOut) {
+    SpliceKitCaption_CMTime invalid = {0, 0, 0, 0};
+    if (!sequence) return invalid;
+
+    SEL durationSel = NSSelectorFromString(@"duration");
+    @try {
+        if ([sequence respondsToSelector:durationSel]) {
+            SpliceKitCaption_CMTime duration =
+                ((SpliceKitCaption_CMTime (*)(id, SEL))STRET_MSG)(sequence, durationSel);
+            if (duration.timescale > 0 && duration.value > 0) {
+                if (sourceOut) *sourceOut = @"sequence.duration";
+                return duration;
+            }
+        }
+    } @catch (__unused NSException *exception) {}
+
+    SEL primarySel = NSSelectorFromString(@"primaryObject");
+    id primary = nil;
+    @try {
+        primary = [sequence respondsToSelector:primarySel]
+            ? ((id (*)(id, SEL))objc_msgSend)(sequence, primarySel) : nil;
+        if ([primary respondsToSelector:durationSel]) {
+            SpliceKitCaption_CMTime duration =
+                ((SpliceKitCaption_CMTime (*)(id, SEL))STRET_MSG)(primary, durationSel);
+            if (duration.timescale > 0 && duration.value > 0) {
+                if (sourceOut) *sourceOut = @"primaryObject.duration";
+                return duration;
+            }
+        }
+    } @catch (__unused NSException *exception) {}
+
+    SEL containedSel = NSSelectorFromString(@"containedItems");
+    SEL effectiveRangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
+    NSArray *items = nil;
+    @try {
+        items = [primary respondsToSelector:containedSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(primary, containedSel) : nil;
+    } @catch (__unused NSException *exception) {}
+    if (![items isKindOfClass:[NSArray class]] ||
+        ![primary respondsToSelector:effectiveRangeSel]) {
+        return invalid;
+    }
+
+    double latestEndSeconds = 0;
+    int32_t preferredTimescale = 0;
+    for (id item in items) {
+        @try {
+            SpliceKitCaption_CMTimeRange range =
+                ((SpliceKitCaption_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
+                    primary, effectiveRangeSel, item);
+            if (range.start.timescale <= 0 || range.duration.timescale <= 0) continue;
+            double endSeconds = SpliceKitCaption_CMTimeToSeconds(range.start) +
+                SpliceKitCaption_CMTimeToSeconds(range.duration);
+            if (!isfinite(endSeconds) || endSeconds <= latestEndSeconds) continue;
+            latestEndSeconds = endSeconds;
+            preferredTimescale = MAX(range.start.timescale, range.duration.timescale);
+        } @catch (__unused NSException *exception) {}
+    }
+    if (latestEndSeconds <= 0 || preferredTimescale <= 0) return invalid;
+
+    SpliceKitCaption_CMTime duration = {
+        llround(latestEndSeconds * preferredTimescale), preferredTimescale, 1, 0
+    };
+    if (sourceOut) *sourceOut = @"primaryObject.effectiveRangeEnd";
+    return duration;
+}
+
+// Return an FCP share source explicitly ranged to the whole active sequence.
+// This avoids inheriting a range selection from the timeline UI.
+static NSArray *SpliceKitCaption_fullTimelineShareSources(id timeline,
+                                                          SpliceKitCaption_CMTime duration,
+                                                          NSString **errorOut) {
+    SEL shareSelectionSel = NSSelectorFromString(@"shareSelection:");
+    if (!timeline || ![timeline respondsToSelector:shareSelectionSel]) {
+        if (errorOut) *errorOut = @"The active timeline cannot create an export source.";
+        return nil;
+    }
+
+    id rawSources = ((id (*)(id, SEL, id))objc_msgSend)(timeline, shareSelectionSel, nil);
+    if (![rawSources isKindOfClass:[NSArray class]] || [(NSArray *)rawSources count] == 0) {
+        if (errorOut) *errorOut = @"Final Cut Pro returned no timeline export source.";
+        return nil;
+    }
+
+    id source = [(NSArray *)rawSources firstObject];
+    SpliceKitCaption_CMTime zero = {0, duration.timescale, 1, duration.epoch};
+    SpliceKitCaption_CMTimeRange fullRange = {zero, duration};
+    id rangedSource = nil;
+
+    // FCP 11 returns FigTimeRangeAndObject here. It conforms to NSCopying but
+    // not NSMutableCopying, so sending -mutableCopy reaches the inherited
+    // implementation and throws for the missing mutableCopyWithZone:. Use its
+    // native range-copy primitive, which also preserves the wrapped sequence.
+    SEL copyWithRangeSel = NSSelectorFromString(@"copyWithRange:");
+    if ([source respondsToSelector:copyWithRangeSel]) {
+        rangedSource = ((id (*)(id, SEL, SpliceKitCaption_CMTimeRange))objc_msgSend)(
+            source, copyWithRangeSel, fullRange);
+    }
+
+    // Compatibility fallback for other FCP builds: reconstruct the same range
+    // wrapper around its represented object using Fig's designated factory.
+    if (!rangedSource) {
+        SEL objectSel = NSSelectorFromString(@"object");
+        id representedObject = [source respondsToSelector:objectSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(source, objectSel) : nil;
+        Class rangeObjectClass = objc_getClass("FigTimeRangeAndObject");
+        SEL factorySel = NSSelectorFromString(@"rangeAndObjectWithRange:andObject:");
+        if (representedObject && rangeObjectClass &&
+            [(id)rangeObjectClass respondsToSelector:factorySel]) {
+            rangedSource = ((id (*)(id, SEL, SpliceKitCaption_CMTimeRange, id))objc_msgSend)(
+                (id)rangeObjectClass, factorySel, fullRange, representedObject);
+        }
+    }
+    if (!rangedSource) {
+        if (errorOut) *errorOut = @"Final Cut Pro could not create an exact full-project export range.";
+        return nil;
+    }
+
+    return @[rangedSource];
+}
+
+static NSString *SpliceKitCaption_fingerprintForShareSources(NSArray *sources) {
+    Class exporterClass = objc_getClass("FFSequenceExporter");
+    SEL fingerprintSel = NSSelectorFromString(@"fingerPrintForSelection:");
+    if (!exporterClass || ![(id)exporterClass respondsToSelector:fingerprintSel]) return nil;
+
+    if (sources.count == 0) return nil;
+    @try {
+        id fingerprint = ((id (*)(id, SEL, id))objc_msgSend)(
+            // FCP asserts that each member is a FigTimeRangeAndObject whose
+            // represented object is an FFAnchoredSequence.
+            (id)exporterClass, fingerprintSel, sources);
+        return fingerprint ? [fingerprint description] : nil;
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[Captions][Render] Snapshot fingerprint unavailable: %@",
+                      exception.reason ?: exception.name);
+        return nil;
+    }
 }
 
 #pragma mark - Word-Progress Template Config (SpliceKit Caption)
@@ -660,7 +821,23 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
                                                                  context:(NSString *)context;
 - (double)captionRangeStart:(id)obj selector:(NSString *)selName;
 - (id)findAudioMediaDeep:(id)node depth:(int)depth;
+- (id)findFirstMediaDeep:(id)node depth:(int)depth;
 - (double)timelineStartOfMedia:(id)media insideContainer:(id)container depth:(int)depth;
+- (double)timelineParentAnchorOffsetForTimelineObject:(id)item;
+- (BOOL)audioPlaybackEnabledForTimelineObject:(id)item;
+- (BOOL)isVideoOnlyTimelineObject:(id)item;
+- (NSArray<NSDictionary *> *)deduplicatedTimelineAudioClipInfos:(NSArray<NSDictionary *> *)clipInfos;
+- (BOOL)readPCMPropertiesAtURL:(NSURL *)url
+                    sampleRate:(double *)sampleRateOut
+                   sampleCount:(int64_t *)sampleCountOut
+                         error:(NSString **)errorOut;
+- (NSURL *)renderActiveTimelineAudioMixWithDuration:(double *)durationOut
+                                         sampleRate:(double *)sampleRateOut
+                                        sampleCount:(int64_t *)sampleCountOut
+                                              error:(NSString **)errorOut;
+- (NSArray<NSDictionary *> *)sampleAlignedWhisperChunksForURL:(NSURL *)audioURL
+                                                   sampleRate:(double)sampleRate
+                                                  sampleCount:(int64_t)sampleCount;
 @end
 
 // Swizzle LKTileView's draggingEntered: to log what FCP receives during drags
@@ -2483,12 +2660,57 @@ static void SpliceKit_installDragSpy(void) {
     return url && [audioExts containsObject:url.pathExtension.lowercaseString];
 }
 
+- (BOOL)audioPlaybackEnabledForTimelineObject:(id)item {
+    if (!item) return NO;
+    @try {
+        SEL audioSel = NSSelectorFromString(@"audioPlayEnable");
+        if ([item respondsToSelector:audioSel] &&
+            !((BOOL (*)(id, SEL))objc_msgSend)(item, audioSel)) {
+            return NO;
+        }
+        SEL playbackSel = NSSelectorFromString(@"isPlaybackEnabled");
+        if ([item respondsToSelector:playbackSel] &&
+            !((BOOL (*)(id, SEL))objc_msgSend)(item, playbackSel)) {
+            return NO;
+        }
+    } @catch (__unused NSException *e) {
+        return YES;
+    }
+    return YES;
+}
+
+- (BOOL)isVideoOnlyTimelineObject:(id)item {
+    if (!item) return NO;
+    SEL videoOnlySel = NSSelectorFromString(@"isVideoOnly");
+    if (![item respondsToSelector:videoOnlySel]) return NO;
+    @try {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(item, videoOnlySel);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
 - (id)findAudioMediaDeep:(id)node depth:(int)depth {
     if (!node || depth > 10) return nil;
     NSString *cls = NSStringFromClass([node class]) ?: @"";
     if ([cls containsString:@"MediaComponent"]) {
         NSURL *url = [self getMediaURLForClip:node];
-        if ([self isAudioFileURL:url]) return node;
+        BOOL isAudioOnly = NO;
+        BOOL hasAudioSources = NO;
+        SEL audioOnlySel = NSSelectorFromString(@"isAudioOnly");
+        SEL hasAudioSel = NSSelectorFromString(@"hasAudioComponentSources");
+        @try {
+            if ([node respondsToSelector:audioOnlySel]) {
+                isAudioOnly = ((BOOL (*)(id, SEL))objc_msgSend)(node, audioOnlySel);
+            }
+            if ([node respondsToSelector:hasAudioSel]) {
+                hasAudioSources = ((BOOL (*)(id, SEL))objc_msgSend)(node, hasAudioSel);
+            }
+        } @catch (__unused NSException *e) {}
+        if ((isAudioOnly || hasAudioSources || [self isAudioFileURL:url]) &&
+            [self audioPlaybackEnabledForTimelineObject:node]) {
+            return node;
+        }
     }
 
     if ([node respondsToSelector:@selector(containedItems)]) {
@@ -2509,9 +2731,18 @@ static void SpliceKit_installDragSpy(void) {
         }
     }
 
-    for (id anchored in [self anchoredItemsForTimelineItem:node]) {
-        id found = [self findAudioMediaDeep:anchored depth:depth + 1];
-        if (found) return found;
+    // FFAnchoredClip exposes the media it references through referencedPrimary,
+    // not primaryObject/containedItems. Do not walk anchoredItems here: those are
+    // connected siblings in timeline space, not media owned by this collection.
+    // Walking them caused a parent clip to claim its connected audio, after which
+    // collectClipsFrom: collected that same audio a second time.
+    SEL referencedPrimarySel = NSSelectorFromString(@"referencedPrimary");
+    if ([node respondsToSelector:referencedPrimarySel]) {
+        id referencedPrimary = ((id (*)(id, SEL))objc_msgSend)(node, referencedPrimarySel);
+        if (referencedPrimary && referencedPrimary != node) {
+            id found = [self findAudioMediaDeep:referencedPrimary depth:depth + 1];
+            if (found) return found;
+        }
     }
     return nil;
 }
@@ -2524,6 +2755,12 @@ static void SpliceKit_installDragSpy(void) {
     if ([container respondsToSelector:@selector(primaryObject)]) {
         primary = ((id (*)(id, SEL))objc_msgSend)(container, @selector(primaryObject));
     }
+    if (!primary) {
+        SEL referencedPrimarySel = NSSelectorFromString(@"referencedPrimary");
+        if ([container respondsToSelector:referencedPrimarySel]) {
+            primary = ((id (*)(id, SEL))objc_msgSend)(container, referencedPrimarySel);
+        }
+    }
 
     id rangeOwner = primary ?: container;
     double directStart = 0;
@@ -2535,8 +2772,8 @@ static void SpliceKit_installDragSpy(void) {
         return directStart;
     }
 
-    double anchoredOffset = [self anchoredOffsetForTimelineObject:media];
-    if (anchoredOffset >= 0) return anchoredOffset;
+    double parentAnchorOffset = [self timelineParentAnchorOffsetForTimelineObject:media];
+    if (parentAnchorOffset >= 0) return parentAnchorOffset;
 
     NSMutableArray *children = [NSMutableArray array];
     if ([container respondsToSelector:@selector(containedItems)]) {
@@ -2544,7 +2781,6 @@ static void SpliceKit_installDragSpy(void) {
         if ([items isKindOfClass:[NSArray class]]) [children addObjectsFromArray:(NSArray *)items];
     }
     if (primary && primary != container) [children addObject:primary];
-    [children addObjectsFromArray:[self anchoredItemsForTimelineItem:container]];
 
     for (id child in children) {
         if (child == media) return 0;
@@ -2555,9 +2791,9 @@ static void SpliceKit_installDragSpy(void) {
                                                              start:&childStart
                                                           duration:&childDuration];
         if (!hasChildStart) {
-            double childAnchored = [self anchoredOffsetForTimelineObject:child];
-            if (childAnchored >= 0) {
-                childStart = childAnchored;
+            double childParentOffset = [self timelineParentAnchorOffsetForTimelineObject:child];
+            if (childParentOffset >= 0) {
+                childStart = childParentOffset;
                 hasChildStart = YES;
             }
         }
@@ -2594,8 +2830,11 @@ static void SpliceKit_installDragSpy(void) {
     }
 }
 
-- (double)anchoredOffsetForTimelineObject:(id)item {
-    SEL offsetSel = NSSelectorFromString(@"anchoredOffset");
+- (double)timelineParentAnchorOffsetForTimelineObject:(id)item {
+    // FCP 11.1 connected timeline objects expose their offset relative to the
+    // parent through timelineParentAnchorOffset. There is no anchoredOffset
+    // selector on FFAnchoredCollection/FFAnchoredClip.
+    SEL offsetSel = NSSelectorFromString(@"timelineParentAnchorOffset");
     if (![item respondsToSelector:offsetSel]) return -1;
 
     @try {
@@ -2617,6 +2856,18 @@ static void SpliceKit_installDragSpy(void) {
     BOOL isMedia = [className containsString:@"MediaComponent"];
     BOOL isCollection = [className containsString:@"Collection"] || [className containsString:@"AnchoredClip"];
     if (!isMedia && !isCollection) return;
+    // isVideoOnly is meaningful on the timeline edit wrapper: FCP may leave an
+    // audio-bearing source file behind a video-only edit, but that source audio
+    // is not part of the audible timeline. Do not apply this test to inner media
+    // components; their isVideoOnly flag describes component type, not edit state.
+    if ([self isVideoOnlyTimelineObject:item]) {
+        SpliceKit_log(@"[Captions] Skipping video-only timeline item %@", className);
+        return;
+    }
+    if (![self audioPlaybackEnabledForTimelineObject:item]) {
+        SpliceKit_log(@"[Captions] Skipping audio-disabled timeline item %@", className);
+        return;
+    }
 
     double clipDuration = 0;
     if ([item respondsToSelector:@selector(duration)]) {
@@ -2631,8 +2882,8 @@ static void SpliceKit_installDragSpy(void) {
                                   primaryObject:primaryObject
                                           start:&timelineStart
                                        duration:&effectiveDuration]) {
-        double anchoredOffset = [self anchoredOffsetForTimelineObject:item];
-        if (anchoredOffset >= 0) timelineStart = anchoredOffset;
+        double parentAnchorOffset = [self timelineParentAnchorOffsetForTimelineObject:item];
+        if (parentAnchorOffset >= 0) timelineStart = defaultTimelinePos + parentAnchorOffset;
     }
 
     if (isMedia) {
@@ -2696,29 +2947,44 @@ static void SpliceKit_installDragSpy(void) {
     }
 }
 
-- (id)findFirstMediaInContainer:(id)container {
-    id subItems = nil;
-    if ([container respondsToSelector:@selector(containedItems)]) {
-        subItems = ((id (*)(id, SEL))objc_msgSend)(container, @selector(containedItems));
+- (id)findFirstMediaDeep:(id)node depth:(int)depth {
+    if (!node || depth > 10) return nil;
+    NSString *className = NSStringFromClass([node class]) ?: @"";
+    if ([className containsString:@"MediaComponent"]) {
+        // A media component may report isVideoOnly even when its owning A/V clip
+        // has an audible embedded audio component. Do not use that component-level
+        // flag to decide whether the timeline clip can be transcribed.
+        return node;
     }
-    if ((!subItems || ![subItems isKindOfClass:[NSArray class]] || [(NSArray *)subItems count] == 0) &&
-        [container respondsToSelector:@selector(primaryObject)]) {
-        id primary = ((id (*)(id, SEL))objc_msgSend)(container, @selector(primaryObject));
-        if (primary && [primary respondsToSelector:@selector(containedItems)]) {
-            subItems = ((id (*)(id, SEL))objc_msgSend)(primary, @selector(containedItems));
-        }
-    }
-    if (!subItems || ![subItems isKindOfClass:[NSArray class]]) return nil;
 
-    for (id sub in (NSArray *)subItems) {
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([cls containsString:@"MediaComponent"]) return sub;
-        if ([cls containsString:@"Collection"] || [cls containsString:@"AnchoredClip"]) {
-            id found = [self findFirstMediaInContainer:sub];
-            if (found) return found;
+    id subItems = nil;
+    if ([node respondsToSelector:@selector(containedItems)]) {
+        subItems = ((id (*)(id, SEL))objc_msgSend)(node, @selector(containedItems));
+    }
+    NSArray *children = nil;
+    if ([subItems isKindOfClass:[NSArray class]]) children = subItems;
+    else if ([subItems isKindOfClass:[NSSet class]]) children = [(NSSet *)subItems allObjects];
+    for (id child in children ?: @[]) {
+        id found = [self findFirstMediaDeep:child depth:depth + 1];
+        if (found) return found;
+    }
+
+    NSArray<NSString *> *ownedPrimarySelectors = @[@"primaryObject", @"referencedPrimary"];
+    for (NSString *selectorName in ownedPrimarySelectors) {
+        SEL selector = NSSelectorFromString(selectorName);
+        if ([node respondsToSelector:selector]) {
+            id primary = ((id (*)(id, SEL))objc_msgSend)(node, selector);
+            if (primary && primary != node) {
+                id found = [self findFirstMediaDeep:primary depth:depth + 1];
+                if (found) return found;
+            }
         }
     }
     return nil;
+}
+
+- (id)findFirstMediaInContainer:(id)container {
+    return [self findFirstMediaDeep:container depth:0];
 }
 
 - (void)addMediaClip:(id)clip duration:(double)clipDuration atTimeline:(double)timelinePos into:(NSMutableArray *)clipInfos {
@@ -2834,6 +3100,66 @@ static void SpliceKit_installDragSpy(void) {
     double timelinePos = 0;
     [self collectClipsFrom:(NSArray *)items primaryObject:primaryObject atTimeline:&timelinePos into:clipInfos];
     return [clipInfos copy];
+}
+
+- (NSArray<NSDictionary *> *)deduplicatedTimelineAudioClipInfos:(NSArray<NSDictionary *> *)clipInfos {
+    NSMutableArray<NSDictionary *> *deduped = [NSMutableArray arrayWithCapacity:clipInfos.count];
+    NSMutableDictionary<NSString *, NSNumber *> *indexByRange = [NSMutableDictionary dictionary];
+    NSUInteger duplicateCount = 0;
+
+    for (NSDictionary *clipInfo in clipInfos) {
+        NSURL *mediaURL = clipInfo[@"mediaURL"];
+        if (![mediaURL isKindOfClass:[NSURL class]]) continue;
+
+        double wordTimeOffset = clipInfo[@"wordTimeOffset"]
+            ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
+        double sourceStart = MAX(0,
+            [clipInfo[@"trimStart"] doubleValue] - [clipInfo[@"mediaOrigin"] doubleValue]);
+        double destinationStart = [clipInfo[@"timelineStart"] doubleValue] + wordTimeOffset;
+        double clipDuration = [clipInfo[@"duration"] doubleValue];
+        double audibleDuration = clipInfo[@"transcribeDuration"]
+            ? [clipInfo[@"transcribeDuration"] doubleValue]
+            : MAX(0, clipDuration - wordTimeOffset);
+        audibleDuration = MIN(audibleDuration, MAX(0, clipDuration - wordTimeOffset));
+
+        // FCP can expose the same audible range through both a collection wrapper
+        // and its A/V media component. Keep deliberate repeats at different timeline
+        // positions, but collapse identical source + destination ranges. Quantizing
+        // to the composition timescale absorbs harmless CMTime conversion noise.
+        NSString *key = [NSString stringWithFormat:@"%@|%lld|%lld",
+            mediaURL.standardizedURL.path ?: mediaURL.path,
+            (long long)llround(sourceStart * 60000.0),
+            (long long)llround(destinationStart * 60000.0)];
+        NSNumber *existingIndex = indexByRange[key];
+        if (!existingIndex) {
+            indexByRange[key] = @(deduped.count);
+            [deduped addObject:clipInfo];
+            continue;
+        }
+
+        duplicateCount++;
+        NSUInteger index = existingIndex.unsignedIntegerValue;
+        NSDictionary *existing = deduped[index];
+        double existingOffset = existing[@"wordTimeOffset"]
+            ? [existing[@"wordTimeOffset"] doubleValue] : 0;
+        double existingDuration = existing[@"transcribeDuration"]
+            ? [existing[@"transcribeDuration"] doubleValue]
+            : MAX(0, [existing[@"duration"] doubleValue] - existingOffset);
+        existingDuration = MIN(existingDuration,
+            MAX(0, [existing[@"duration"] doubleValue] - existingOffset));
+
+        // Wrapper and component durations can differ. Their common (shorter)
+        // interval is the range that is definitely audible in both views.
+        if (audibleDuration < existingDuration) deduped[index] = clipInfo;
+        SpliceKit_log(@"[Captions] Deduped duplicate timeline audio range %@ source=%.3f timeline=%.3f",
+                      mediaURL.lastPathComponent, sourceStart, destinationStart);
+    }
+
+    if (duplicateCount > 0) {
+        SpliceKit_log(@"[Captions] Deduplicated %lu -> %lu timeline audio ranges",
+                      (unsigned long)clipInfos.count, (unsigned long)deduped.count);
+    }
+    return [deduped copy];
 }
 
 #pragma mark - Persistent Whisper serve helper
@@ -3396,134 +3722,388 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     [self transcriptionFinishedWithWords:allWords];
 }
 
-// Render exactly the enabled source ranges represented by the timeline clips into
-// one audio asset. Placing each range at its real timeline position preserves cuts
-// and gaps, while avoiding the discarded pre/post-roll audio that caused Whisper
-// to emit clipped context words at synchronized-clip boundaries.
-- (NSURL *)continuousTimelineAudioForClipInfos:(NSArray<NSDictionary *> *)clipInfos
-                                         error:(NSString **)errorOut {
-    AVMutableComposition *composition = [AVMutableComposition composition];
-    NSUInteger insertedTrackRanges = 0;
-    double timelineDuration = 0;
+// Read the physical PCM clock from a rendered file. Caption timing is derived from
+// this integer sample count, never from chained clip durations or AAC timestamps.
+- (BOOL)readPCMPropertiesAtURL:(NSURL *)url
+                    sampleRate:(double *)sampleRateOut
+                   sampleCount:(int64_t *)sampleCountOut
+                         error:(NSString **)errorOut {
+    if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+        if (errorOut) *errorOut = @"The rendered timeline audio file does not exist.";
+        return NO;
+    }
 
-    for (NSDictionary *clipInfo in clipInfos) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        if (![mediaURL isKindOfClass:[NSURL class]]) continue;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    AVAssetTrack *track = tracks.firstObject;
+    if (!track) {
+        if (errorOut) *errorOut = @"Final Cut Pro's timeline render contains no audio track.";
+        return NO;
+    }
 
-        double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
-        double clipDuration = [clipInfo[@"duration"] doubleValue];
-        double wordTimeOffset = clipInfo[@"wordTimeOffset"]
-            ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
-        double trimStart = [clipInfo[@"trimStart"] doubleValue];
-        double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-        double sourceStart = MAX(0, trimStart - mediaOrigin);
-        double requestedDuration = clipInfo[@"transcribeDuration"]
-            ? [clipInfo[@"transcribeDuration"] doubleValue]
-            : MAX(0, clipDuration - wordTimeOffset);
-        double destinationStart = timelineStart + wordTimeOffset;
-        timelineDuration = MAX(timelineDuration, timelineStart + clipDuration);
+    double sampleRate = 0;
+    id formatObject = track.formatDescriptions.firstObject;
+    if (formatObject) {
+        CMAudioFormatDescriptionRef format = (__bridge CMAudioFormatDescriptionRef)formatObject;
+        const AudioStreamBasicDescription *asbd =
+            CMAudioFormatDescriptionGetStreamBasicDescription(format);
+        if (asbd) sampleRate = asbd->mSampleRate;
+    }
+    if (!isfinite(sampleRate) || sampleRate <= 0) {
+        if (errorOut) *errorOut = @"Could not read the timeline render's PCM sample rate.";
+        return NO;
+    }
 
-        if (!isfinite(sourceStart) || !isfinite(requestedDuration) ||
-            !isfinite(destinationStart) || requestedDuration <= 0 || destinationStart < 0) {
-            SpliceKit_log(@"[Captions] Skipping invalid timeline audio range for %@",
-                          mediaURL.lastPathComponent);
-            continue;
-        }
+    NSError *readerError = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerError];
+    if (!reader) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not inspect timeline PCM: %@",
+            readerError.localizedDescription ?: @"reader setup failed"];
+        return NO;
+    }
+    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc]
+        initWithTrack:track outputSettings:nil];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) {
+        if (errorOut) *errorOut = @"Could not inspect the timeline render's PCM samples.";
+        return NO;
+    }
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not read timeline PCM: %@",
+            reader.error.localizedDescription ?: @"reader failed to start"];
+        return NO;
+    }
 
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:mediaURL options:nil];
-        NSArray<AVAssetTrack *> *sourceTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (sourceTracks.count == 0) {
-            SpliceKit_log(@"[Captions] No audio track in %@; preserving its timeline gap",
-                          mediaURL.lastPathComponent);
-            continue;
-        }
+    int64_t sampleCount = 0;
+    while (reader.status == AVAssetReaderStatusReading) {
+        CMSampleBufferRef buffer = [output copyNextSampleBuffer];
+        if (!buffer) break;
+        sampleCount += CMSampleBufferGetNumSamples(buffer);
+        CFRelease(buffer);
+    }
+    if (reader.status == AVAssetReaderStatusFailed || sampleCount <= 0) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not count timeline PCM samples: %@",
+            reader.error.localizedDescription ?: @"empty render"];
+        return NO;
+    }
 
-        double assetDuration = CMTimeGetSeconds(asset.duration);
-        double availableDuration = requestedDuration;
-        if (isfinite(assetDuration) && assetDuration > 0) {
-            availableDuration = MIN(availableDuration, MAX(0, assetDuration - sourceStart));
-        }
-        availableDuration = MIN(availableDuration, MAX(0, clipDuration - wordTimeOffset));
-        if (availableDuration <= 0) continue;
+    if (sampleRateOut) *sampleRateOut = sampleRate;
+    if (sampleCountOut) *sampleCountOut = sampleCount;
+    return YES;
+}
 
-        CMTimeRange sourceRange = CMTimeRangeMake(
-            CMTimeMakeWithSeconds(sourceStart, 60000),
-            CMTimeMakeWithSeconds(availableDuration, 60000));
-        CMTime destinationTime = CMTimeMakeWithSeconds(destinationStart, 60000);
+// Ask FCP's own sequence exporter to render the exact full-project playback mix.
+// This is the authoritative source for roles, enabled state, synchronized clips,
+// compounds, effects, fades, retiming, overlaps, and timeline silence.
+- (NSURL *)renderActiveTimelineAudioMixWithDuration:(double *)durationOut
+                                         sampleRate:(double *)sampleRateOut
+                                        sampleCount:(int64_t *)sampleCountOut
+                                              error:(NSString **)errorOut {
+    NSString *directoryName = [NSString stringWithFormat:@"splicekit-caption-render-%@",
+                               NSUUID.UUID.UUIDString];
+    NSURL *renderDirectory = [NSURL fileURLWithPath:
+        [NSTemporaryDirectory() stringByAppendingPathComponent:directoryName]
+                                    isDirectory:YES];
+    NSError *directoryError = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtURL:renderDirectory
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:&directoryError]) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not create timeline render folder: %@",
+            directoryError.localizedDescription ?: @"unknown error"];
+        return nil;
+    }
+    NSURL *requestedOutputURL = [renderDirectory URLByAppendingPathComponent:@"timeline-mix.wav"];
 
-        // Use one composition track per source track so files containing several
-        // enabled audio streams are mixed together instead of one overwriting another.
-        for (AVAssetTrack *sourceTrack in sourceTracks) {
-            AVMutableCompositionTrack *destinationTrack = [composition
-                addMutableTrackWithMediaType:AVMediaTypeAudio
-                           preferredTrackID:kCMPersistentTrackID_Invalid];
-            NSError *insertError = nil;
-            if ([destinationTrack insertTimeRange:sourceRange
-                                          ofTrack:sourceTrack
-                                           atTime:destinationTime
-                                            error:&insertError]) {
-                insertedTrackRanges++;
-            } else {
-                [composition removeTrack:destinationTrack];
-                SpliceKit_log(@"[Captions] Could not place %@ audio on timeline: %@",
-                              mediaURL.lastPathComponent,
-                              insertError.localizedDescription ?: @"unknown insertion error");
+    __block id capturedSequence = nil;
+    __block SpliceKitCaption_CMTime capturedDuration = {0, 0, 0, 0};
+    __block NSString *capturedFingerprint = nil;
+    __block NSString *setupError = nil;
+    // Keep the export graph alive until the asynchronous share operation finishes.
+    __block id queuedExporter = nil;
+    __block id queuedDestination = nil;
+    __block NSString *setupStage = @"resolve active timeline";
+
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id timeline = SpliceKit_getActiveTimelineModule();
+            if (!timeline) { setupError = @"No active timeline. Open a project first."; return; }
+            SEL sequenceSel = NSSelectorFromString(@"sequence");
+            capturedSequence = [timeline respondsToSelector:sequenceSel]
+                ? ((id (*)(id, SEL))objc_msgSend)(timeline, sequenceSel) : nil;
+            if (!capturedSequence) {
+                setupError = @"The active timeline has no sequence. Open a project first.";
+                return;
             }
+            NSString *durationSource = nil;
+            capturedDuration = SpliceKitCaption_programDurationForSequence(
+                capturedSequence, &durationSource);
+            double sequenceSeconds = SpliceKitCaption_CMTimeToSeconds(capturedDuration);
+            if (capturedDuration.timescale <= 0 || !isfinite(sequenceSeconds) || sequenceSeconds <= 0) {
+                setupError = [NSString stringWithFormat:
+                    @"Could not resolve the active %@ project duration.",
+                    NSStringFromClass([capturedSequence class]) ?: @"timeline"];
+                return;
+            }
+            SpliceKit_log(@"[Captions][Render] Duration %@ = %lld/%d (%.6fs)",
+                          durationSource ?: @"unknown", capturedDuration.value,
+                          capturedDuration.timescale, sequenceSeconds);
+
+            setupStage = @"create full-project share source";
+            NSString *sourceError = nil;
+            NSArray *sources = SpliceKitCaption_fullTimelineShareSources(
+                timeline, capturedDuration, &sourceError);
+            if (sources.count == 0) {
+                setupError = sourceError ?: @"Could not create a full-project audio source.";
+                return;
+            }
+            setupStage = @"fingerprint timeline snapshot";
+            capturedFingerprint = SpliceKitCaption_fingerprintForShareSources(sources);
+
+            setupStage = @"configure audio export destination";
+            Class destinationClass = objc_getClass("FFShareDestination");
+            SEL allDestinationsSel = NSSelectorFromString(@"allDestinations");
+            NSArray *destinations = destinationClass && [(id)destinationClass respondsToSelector:allDestinationsSel]
+                ? ((id (*)(id, SEL))objc_msgSend)((id)destinationClass, allDestinationsSel) : nil;
+            id baseDestination = nil;
+            Class exportMediaClass = objc_getClass("FFShareExportMediaDestination");
+            for (id candidate in destinations ?: @[]) {
+                if (exportMediaClass && [candidate isKindOfClass:exportMediaClass]) {
+                    baseDestination = candidate;
+                    break;
+                }
+            }
+            queuedDestination = [baseDestination respondsToSelector:@selector(copyWithZone:)]
+                ? ((id (*)(id, SEL, NSZone *))objc_msgSend)(baseDestination,
+                    @selector(copyWithZone:), NULL) : nil;
+            if (!queuedDestination) {
+                setupError = @"Final Cut Pro's Export File destination is unavailable.";
+                return;
+            }
+
+            SEL setExportOptionSel = NSSelectorFromString(@"setExportOption:");
+            if (![queuedDestination respondsToSelector:setExportOptionSel]) {
+                setupError = @"Final Cut Pro cannot configure an audio-only timeline export.";
+                return;
+            }
+            // FFShareExportMediaDestination export option 3 is audio-only.
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+                queuedDestination, setExportOptionSel, (NSInteger)3);
+
+            id waveSetting = nil;
+            SEL audioSettingsSel = NSSelectorFromString(@"audioStompSettings");
+            NSArray *audioSettings = [queuedDestination respondsToSelector:audioSettingsSel]
+                ? ((id (*)(id, SEL))objc_msgSend)(queuedDestination, audioSettingsSel) : nil;
+            for (id setting in audioSettings ?: @[]) {
+                NSString *description = [setting description] ?: @"";
+                if ([description localizedCaseInsensitiveContainsString:@"Waveform Audio File Format"] ||
+                    [description localizedCaseInsensitiveContainsString:@"WAV"]) {
+                    waveSetting = setting;
+                    break;
+                }
+            }
+            SEL setAudioSettingSel = NSSelectorFromString(@"setAudioStompSetting:applyPreset:");
+            if (!waveSetting || ![queuedDestination respondsToSelector:setAudioSettingSel]) {
+                setupError = @"Final Cut Pro's uncompressed WAV export setting is unavailable.";
+                return;
+            }
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                queuedDestination, setAudioSettingSel, waveSetting, YES);
+            SEL setRangeOnlySel = NSSelectorFromString(@"setExportInOutRangeOnly:");
+            if ([queuedDestination respondsToSelector:setRangeOnlySel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(queuedDestination, setRangeOnlySel, NO);
+            }
+            SEL setActionSel = NSSelectorFromString(@"setAction:");
+            if ([queuedDestination respondsToSelector:setActionSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(queuedDestination, setActionSel, nil);
+            }
+
+            setupStage = @"create sequence exporter";
+            Class exporterClass = objc_getClass("FFSequenceExporter");
+            SEL exporterSel = NSSelectorFromString(@"sequenceExporterWithSelection:useTimelinePlayback:");
+            Class pairClass = objc_getClass("FCPair");
+            SEL pairSel = NSSelectorFromString(@"pairWithFirst:second:");
+            NSMutableArray *timelinePlaybackPairs = [NSMutableArray arrayWithCapacity:sources.count];
+            if (pairClass && [(id)pairClass respondsToSelector:pairSel]) {
+                for (id source in sources) {
+                    id pair = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                        (id)pairClass, pairSel, source, @YES);
+                    if (pair) [timelinePlaybackPairs addObject:pair];
+                }
+            }
+            if (timelinePlaybackPairs.count != sources.count) {
+                setupError = @"Final Cut Pro could not describe the timeline-playback share sources.";
+                return;
+            }
+            queuedExporter = exporterClass && [(id)exporterClass respondsToSelector:exporterSel]
+                ? ((id (*)(id, SEL, id, id))objc_msgSend)(
+                    // Despite its Boolean-sounding name, this argument is an
+                    // enumerable object (type encoding @). Each member is an
+                    // FCPair whose first value is the Fig range source and whose
+                    // second value says to render it through timeline playback.
+                    (id)exporterClass, exporterSel, sources, timelinePlaybackPairs) : nil;
+            if (!queuedExporter) {
+                setupError = @"Final Cut Pro could not create a timeline-playback exporter.";
+                return;
+            }
+
+            setupStage = @"convert and queue FCP share sources";
+            NSString *silentShareError = nil;
+            if (!SpliceKit_queueSequenceExporterSilently(
+                    queuedExporter, queuedDestination, renderDirectory,
+                    requestedOutputURL.lastPathComponent, &silentShareError)) {
+                setupError = silentShareError ?: @"Final Cut Pro could not queue the timeline audio render.";
+                return;
+            }
+            SpliceKit_log(@"[Captions][Render] Queued authoritative FCP timeline mix: %.6fs fingerprint=%@",
+                          sequenceSeconds, capturedFingerprint ?: @"<unavailable>");
+        } @catch (NSException *exception) {
+            setupError = [NSString stringWithFormat:
+                @"Final Cut Pro timeline render failed while attempting to %@: %@",
+                setupStage ?: @"prepare the export", exception.reason ?: exception.name];
         }
-    }
+    });
 
-    if (insertedTrackRanges == 0) {
-        if (errorOut) *errorOut = @"Could not assemble any enabled timeline audio for transcription.";
+    if (setupError.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtURL:renderDirectory error:nil];
+        if (errorOut) *errorOut = setupError;
         return nil;
     }
 
-    // Keep trailing timeline silence if the final visible clip has no audio.
-    CMTime desiredDuration = CMTimeMakeWithSeconds(timelineDuration, 60000);
-    if (CMTIME_IS_NUMERIC(desiredDuration) &&
-        CMTimeCompare(composition.duration, desiredDuration) < 0) {
-        [composition insertEmptyTimeRange:CMTimeRangeMake(
-            composition.duration, CMTimeSubtract(desiredDuration, composition.duration))];
+    double sequenceDuration = SpliceKitCaption_CMTimeToSeconds(capturedDuration);
+    NSTimeInterval timeout = MIN(MAX(120.0, sequenceDuration * 4.0 + 60.0), 1800.0);
+    NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
+    NSURL *completedURL = nil;
+    double renderedSampleRate = 0;
+    int64_t renderedSampleCount = 0;
+    NSString *lastValidationError = nil;
+
+    while ([NSDate timeIntervalSinceReferenceDate] < deadline) {
+        NSArray<NSURL *> *files = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtURL:renderDirectory
+            includingPropertiesForKeys:nil options:0 error:nil];
+        for (NSURL *candidate in files ?: @[]) {
+            if (![candidate.pathExtension.lowercaseString isEqualToString:@"wav"]) continue;
+            double candidateRate = 0;
+            int64_t candidateSamples = 0;
+            NSString *candidateError = nil;
+            if (![self readPCMPropertiesAtURL:candidate sampleRate:&candidateRate
+                                  sampleCount:&candidateSamples error:&candidateError]) {
+                lastValidationError = candidateError;
+                continue;
+            }
+            int64_t expectedSamples = llround(sequenceDuration * candidateRate);
+            int64_t delta = llabs(candidateSamples - expectedSamples);
+            if (delta > 1) {
+                lastValidationError = [NSString stringWithFormat:
+                    @"Timeline PCM length mismatch: expected %lld samples, got %lld (%lld-sample difference).",
+                    expectedSamples, candidateSamples, delta];
+                continue;
+            }
+            completedURL = candidate;
+            renderedSampleRate = candidateRate;
+            renderedSampleCount = candidateSamples;
+            break;
+        }
+        if (completedURL) break;
+        [NSThread sleepForTimeInterval:0.25];
     }
 
-    NSString *filename = [NSString stringWithFormat:@"splicekit-caption-timeline-%@.m4a",
-                          NSUUID.UUID.UUIDString];
-    NSURL *outputURL = [NSURL fileURLWithPath:
-        [NSTemporaryDirectory() stringByAppendingPathComponent:filename]];
-    AVAssetExportSession *exporter = [[AVAssetExportSession alloc]
-        initWithAsset:composition presetName:AVAssetExportPresetAppleM4A];
-    if (!exporter) {
-        if (errorOut) *errorOut = @"Could not initialize the exact-timeline audio exporter.";
-        return nil;
-    }
-    exporter.outputURL = outputURL;
-    exporter.outputFileType = AVFileTypeAppleM4A;
-    exporter.shouldOptimizeForNetworkUse = NO;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [exporter exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_semaphore_signal(sem);
-    }];
-    NSTimeInterval timeout = MIN(MAX(120.0, timelineDuration * 2.0 + 60.0), 1800.0);
-    long waitResult = dispatch_semaphore_wait(sem,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        [exporter cancelExport];
-        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-        if (errorOut) *errorOut = @"Timed out assembling exact timeline audio for transcription.";
-        return nil;
-    }
-    if (exporter.status != AVAssetExportSessionStatusCompleted) {
-        NSString *detail = exporter.error.localizedDescription ?: @"unsupported timeline audio";
-        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-        if (errorOut) *errorOut = [NSString stringWithFormat:
-            @"Could not assemble exact timeline audio: %@", detail];
+    if (!completedURL) {
+        [[NSFileManager defaultManager] removeItemAtURL:renderDirectory error:nil];
+        if (errorOut) *errorOut = lastValidationError ?: @"Timed out rendering Final Cut Pro's timeline audio mix.";
         return nil;
     }
 
-    SpliceKit_log(@"[Captions] Assembled %lu exact timeline audio ranges into %@ (%.3fs)",
-                  (unsigned long)insertedTrackRanges, outputURL.lastPathComponent,
-                  timelineDuration);
-    return outputURL;
+    __block BOOL snapshotMatches = NO;
+    __block NSString *snapshotError = nil;
+    SpliceKit_executeOnMainThread(^{
+        id timeline = SpliceKit_getActiveTimelineModule();
+        id currentSequence = timeline && [timeline respondsToSelector:NSSelectorFromString(@"sequence")]
+            ? ((id (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"sequence")) : nil;
+        if (currentSequence != capturedSequence) {
+            snapshotError = @"The active project changed while transcription audio was rendering.";
+            return;
+        }
+        SpliceKitCaption_CMTime currentDuration =
+            SpliceKitCaption_programDurationForSequence(currentSequence, NULL);
+        if (!SpliceKitCaption_CMTimesEqual(currentDuration, capturedDuration)) {
+            snapshotError = @"The project duration changed while transcription audio was rendering.";
+            return;
+        }
+        NSString *sourceError = nil;
+        NSArray *currentSources = SpliceKitCaption_fullTimelineShareSources(
+            timeline, currentDuration, &sourceError);
+        NSString *currentFingerprint = currentSources.count > 0
+            ? SpliceKitCaption_fingerprintForShareSources(currentSources) : nil;
+        if (capturedFingerprint.length > 0 && currentFingerprint.length > 0 &&
+            ![capturedFingerprint isEqualToString:currentFingerprint]) {
+            snapshotError = @"The project edits changed while transcription audio was rendering.";
+            return;
+        }
+        snapshotMatches = YES;
+    });
+    if (!snapshotMatches) {
+        [[NSFileManager defaultManager] removeItemAtURL:renderDirectory error:nil];
+        if (errorOut) *errorOut = snapshotError ?: @"The project changed during timeline rendering.";
+        return nil;
+    }
+
+    SpliceKit_log(@"[Captions][Render] Verified FCP mix %@: %.0f Hz, %lld samples, %.6fs",
+                  completedURL.lastPathComponent, renderedSampleRate,
+                  renderedSampleCount, renderedSampleCount / renderedSampleRate);
+    if (durationOut) *durationOut = sequenceDuration;
+    if (sampleRateOut) *sampleRateOut = renderedSampleRate;
+    if (sampleCountOut) *sampleCountOut = renderedSampleCount;
+    return completedURL;
+}
+
+// Use fixed integer sample windows with symmetric context overlap. The midpoint
+// ownership rule later assigns every word to exactly one chunk, so no timestamps
+// are derived from concatenated clips or accumulated floating-point durations.
+- (NSArray<NSDictionary *> *)sampleAlignedWhisperChunksForURL:(NSURL *)audioURL
+                                                   sampleRate:(double)sampleRate
+                                                  sampleCount:(int64_t)sampleCount {
+    if (!audioURL || sampleRate <= 0 || sampleCount <= 0) return @[];
+    int64_t chunkSamples = MAX((int64_t)1, llround(45.0 * sampleRate));
+    int64_t overlapSamples = MAX((int64_t)0, llround(2.0 * sampleRate));
+    int64_t stepSamples = MAX((int64_t)1, chunkSamples - overlapSamples);
+    NSMutableArray<NSDictionary *> *chunks = [NSMutableArray array];
+    for (int64_t startSample = 0; startSample < sampleCount; startSample += stepSamples) {
+        int64_t count = MIN(chunkSamples, sampleCount - startSample);
+        [chunks addObject:@{
+            @"file": audioURL.path,
+            @"startSample": @(startSample),
+            @"sampleCount": @(count),
+            @"sampleRate": @(sampleRate),
+            // Retain seconds for diagnostics and older helper compatibility.
+            @"start": @(startSample / sampleRate),
+            @"duration": @(count / sampleRate),
+        }];
+        if (startSample + count >= sampleCount) break;
+    }
+    return [chunks copy];
+}
+
+- (NSDictionary *)renderTimelineAudioMixForDiagnostics {
+    double duration = 0;
+    double sampleRate = 0;
+    int64_t sampleCount = 0;
+    NSString *renderError = nil;
+    NSURL *url = [self renderActiveTimelineAudioMixWithDuration:&duration
+                                                    sampleRate:&sampleRate
+                                                   sampleCount:&sampleCount
+                                                         error:&renderError];
+    if (!url) return @{@"error": renderError ?: @"Timeline audio render failed."};
+    return @{
+        @"status": @"ok",
+        @"path": url.path,
+        @"duration": @(duration),
+        @"sampleRate": @(sampleRate),
+        @"sampleCount": @(sampleCount),
+        @"message": @"Rendered and sample-validated Final Cut Pro timeline audio mix.",
+    };
 }
 
 - (void)performCaptionTranscription {
@@ -3573,7 +4153,10 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     SpliceKit_log(@"[Captions] Using %@ at: %@", binaryName, binaryPath);
     SpliceKitTranscriptDiag_logBinaryInfo(binaryPath);
 
-    // Collect clips from the active timeline
+    BOOL usesRenderedTimelineAudio = [engineID hasPrefix:@"whisper"];
+
+    // Non-Whisper engines retain their per-source compatibility path. Whisper
+    // never traverses the timeline object graph; FCP renders the audible mix.
     __block NSArray *clips = nil;
 
     SpliceKit_executeOnMainThread(^{
@@ -3598,32 +4181,36 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             if (!sequence) { [self transcriptionFailedWithError:@"No sequence in timeline."]; return; }
 
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
-                : nil;
+            if (!usesRenderedTimelineAudio) {
+                id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
+                    ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
+                    : nil;
 
-            NSString *collectError = nil;
-            clips = [self collectClipInfosForSequence:sequence
-                                         primaryObject:primaryObj
-                                          errorMessage:&collectError];
-            if (!clips) {
-                [self transcriptionFailedWithError:collectError ?: @"No items on timeline."];
-                return;
+                NSString *collectError = nil;
+                clips = [self collectClipInfosForSequence:sequence
+                                             primaryObject:primaryObj
+                                              errorMessage:&collectError];
+                if (!clips) {
+                    [self transcriptionFailedWithError:collectError ?: @"No items on timeline."];
+                    return;
+                }
             }
         } @catch (NSException *e) {
             [self transcriptionFailedWithError:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
         }
     });
 
-    if (!clips || clips.count == 0) {
+    if (!usesRenderedTimelineAudio && (!clips || clips.count == 0)) {
         if (self.status != SpliceKitCaptionStatusError) {
             [self transcriptionFailedWithError:@"No media clips found on timeline."];
         }
         return;
     }
 
-    SpliceKit_log(@"[Captions] Found %lu items on timeline", (unsigned long)clips.count);
-    SpliceKitTranscriptDiag_logClipInfos(clips, engineLabel);
+    if (!usesRenderedTimelineAudio) {
+        SpliceKit_log(@"[Captions] Found %lu items on timeline", (unsigned long)clips.count);
+        SpliceKitTranscriptDiag_logClipInfos(clips, engineLabel);
+    }
 
     // Filter to clips with media URLs
     static NSSet<NSString *> *imageExtensions;
@@ -3632,23 +4219,28 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
             @"gif", @"tiff", @"tif", @"bmp", @"webp", nil];
     }
     NSMutableArray *transcribableClips = [NSMutableArray array];
-    for (NSDictionary *clipInfo in clips) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        if (!mediaURL) continue;
-        if ([imageExtensions containsObject:mediaURL.pathExtension.lowercaseString]) continue;
-        double dur = [clipInfo[@"duration"] doubleValue];
-        if (dur < 0.5) continue;
-        [transcribableClips addObject:clipInfo];
+    if (!usesRenderedTimelineAudio) {
+        for (NSDictionary *clipInfo in clips) {
+            NSURL *mediaURL = clipInfo[@"mediaURL"];
+            if (!mediaURL) continue;
+            if ([imageExtensions containsObject:mediaURL.pathExtension.lowercaseString]) continue;
+            double dur = [clipInfo[@"duration"] doubleValue];
+            if (dur < 0.5) continue;
+            [transcribableClips addObject:clipInfo];
+        }
+        transcribableClips = [[self deduplicatedTimelineAudioClipInfos:transcribableClips] mutableCopy];
     }
 
-    if (transcribableClips.count == 0) {
+    if (!usesRenderedTimelineAudio && transcribableClips.count == 0) {
         [self transcriptionFailedWithError:@"No transcribable clips found on timeline."];
         return;
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.statusLabel.stringValue = [NSString stringWithFormat:@"Transcribing %lu clips with %@...",
-            (unsigned long)transcribableClips.count, engineLabel];
+        self.statusLabel.stringValue = usesRenderedTimelineAudio
+            ? [NSString stringWithFormat:@"Rendering Final Cut timeline mix for %@...", engineLabel]
+            : [NSString stringWithFormat:@"Transcribing %lu clips with %@...",
+                (unsigned long)transcribableClips.count, engineLabel];
         if (self.progressBar) {
             self.progressBar.hidden = NO;
             self.progressBar.indeterminate = NO;
@@ -3660,25 +4252,40 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     // pre/post-roll is not part of the edited program. Assemble the exact audible
     // timeline once and decode it continuously so model timestamps are already
     // timeline-relative. Other engines retain the established per-clip batch path.
-    BOOL usesContinuousTimelineAudio = [engineID hasPrefix:@"whisper"];
+    BOOL usesContinuousTimelineAudio = usesRenderedTimelineAudio;
     NSString *manifestName = [NSString stringWithFormat:@"splicekit_caption_batch_%@.json",
                               NSUUID.UUID.UUIDString];
     NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:manifestName];
-    NSMutableArray *manifestEntries = [NSMutableArray arrayWithCapacity:transcribableClips.count];
+    NSMutableArray *manifestEntries = [NSMutableArray arrayWithCapacity:
+        usesRenderedTimelineAudio ? 4 : transcribableClips.count];
     NSURL *continuousTimelineAudioURL = nil;
+    double renderedTimelineDuration = 0;
+    double renderedTimelineSampleRate = 0;
+    int64_t renderedTimelineSampleCount = 0;
+    NSArray<NSDictionary *> *renderedChunkInfos = nil;
     if (usesContinuousTimelineAudio) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.statusLabel.stringValue = [NSString stringWithFormat:
-                @"Preparing exact timeline audio for %@...", engineLabel];
+                @"Rendering Final Cut timeline audio for %@...", engineLabel];
         });
         NSString *assemblyError = nil;
-        continuousTimelineAudioURL = [self continuousTimelineAudioForClipInfos:transcribableClips
-                                                                          error:&assemblyError];
+        continuousTimelineAudioURL = [self renderActiveTimelineAudioMixWithDuration:&renderedTimelineDuration
+                                                                          sampleRate:&renderedTimelineSampleRate
+                                                                         sampleCount:&renderedTimelineSampleCount
+                                                                               error:&assemblyError];
         if (!continuousTimelineAudioURL) {
             [self transcriptionFailedWithError:assemblyError ?: @"Could not prepare timeline audio for transcription."];
             return;
         }
-        [manifestEntries addObject:@{@"file": continuousTimelineAudioURL.path}];
+        renderedChunkInfos = [self sampleAlignedWhisperChunksForURL:continuousTimelineAudioURL
+                                                          sampleRate:renderedTimelineSampleRate
+                                                         sampleCount:renderedTimelineSampleCount];
+        if (renderedChunkInfos.count == 0) {
+            [[NSFileManager defaultManager] removeItemAtURL:continuousTimelineAudioURL error:nil];
+            [self transcriptionFailedWithError:@"The rendered timeline audio has no PCM samples."];
+            return;
+        }
+        [manifestEntries addObjectsFromArray:renderedChunkInfos];
     } else {
         for (NSDictionary *clipInfo in transcribableClips) {
             NSURL *mediaURL = clipInfo[@"mediaURL"];
@@ -3699,7 +4306,8 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifestEntries options:0 error:nil];
     if (![manifestData writeToFile:manifestPath atomically:YES]) {
         if (continuousTimelineAudioURL) {
-            [[NSFileManager defaultManager] removeItemAtURL:continuousTimelineAudioURL error:nil];
+            [[NSFileManager defaultManager] removeItemAtURL:
+                continuousTimelineAudioURL.URLByDeletingLastPathComponent error:nil];
         }
         [self transcriptionFailedWithError:@"Could not create the caption transcription request."];
         return;
@@ -3708,8 +4316,8 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 
     NSUInteger uniqueFileCount = [[NSSet setWithArray:[manifestEntries valueForKey:@"file"]] count];
     if (usesContinuousTimelineAudio) {
-        SpliceKit_log(@"[Captions] %@ batch: one exact timeline audio stream from %lu clips",
-            engineLabel, (unsigned long)transcribableClips.count);
+        SpliceKit_log(@"[Captions] %@ batch: %lu sample-aligned chunk(s) from authoritative FCP timeline mix",
+            engineLabel, (unsigned long)renderedChunkInfos.count);
     } else {
         SpliceKit_log(@"[Captions] %@ batch: %lu clips (per-clip ranges), %lu unique source files",
             engineLabel, (unsigned long)transcribableClips.count, (unsigned long)uniqueFileCount);
@@ -3735,7 +4343,8 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
             }, &serveErr);
         [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
         if (continuousTimelineAudioURL) {
-            [[NSFileManager defaultManager] removeItemAtURL:continuousTimelineAudioURL error:nil];
+            [[NSFileManager defaultManager] removeItemAtURL:
+                continuousTimelineAudioURL.URLByDeletingLastPathComponent error:nil];
         }
         if (!stdoutData) {
             [self transcriptionFailedWithError:serveErr ?: [NSString stringWithFormat:@"%@ transcription failed. Check log for details.", engineLabel]];
@@ -3889,81 +4498,72 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
     SpliceKitTranscriptDiag_logParsedResults(batchResults);
     NSMutableArray<SpliceKitTranscriptWord *> *allWords = [NSMutableArray array];
     if (usesContinuousTimelineAudio) {
-        // The single rendered asset starts at timeline zero, so Whisper timestamps
-        // are already final. Clip ownership is attached only as editing metadata;
-        // it must never clamp or otherwise alter the model's continuous timing.
-        NSArray *wordDicts = (batchResults.count > 0 &&
-            [batchResults[0][@"words"] isKindOfClass:[NSArray class]])
-            ? batchResults[0][@"words"] : nil;
-        if (!wordDicts) {
+        if (batchResults.count != renderedChunkInfos.count) {
             [self transcriptionFailedWithError:[NSString stringWithFormat:
-                @"%@ returned no words for the assembled timeline audio.", engineLabel]];
+                @"%@ returned %lu timeline chunks; expected %lu. No captions were applied.",
+                engineLabel, (unsigned long)batchResults.count,
+                (unsigned long)renderedChunkInfos.count]];
             return;
         }
 
-        double timelineDuration = 0;
-        for (NSDictionary *clipInfo in transcribableClips) {
-            timelineDuration = MAX(timelineDuration,
-                [clipInfo[@"timelineStart"] doubleValue] + [clipInfo[@"duration"] doubleValue]);
-        }
-        NSUInteger boundarySpanningWords = 0;
-        for (NSDictionary *wd in wordDicts) {
-            double decodedStart = [wd[@"startTime"] doubleValue];
-            double decodedEnd = [wd[@"endTime"] doubleValue];
-            if (!isfinite(decodedStart) || decodedEnd <= 0 || decodedStart >= timelineDuration) continue;
-            if (!isfinite(decodedEnd) || decodedEnd <= decodedStart) {
-                decodedEnd = decodedStart + [self captionFrameDurationSeconds];
-            }
-            double wordStart = MAX(0, decodedStart);
-            double wordEnd = MIN(timelineDuration, decodedEnd);
-            if (wordEnd <= wordStart) continue;
+        int64_t halfOverlapSamples = llround(renderedTimelineSampleRate);
+        NSUInteger rawWordCount = 0;
+        for (NSUInteger chunkIndex = 0; chunkIndex < renderedChunkInfos.count; chunkIndex++) {
+            NSDictionary *chunk = renderedChunkInfos[chunkIndex];
+            NSDictionary *result = batchResults[chunkIndex];
+            NSArray *wordDicts = [result[@"words"] isKindOfClass:[NSArray class]]
+                ? result[@"words"] : nil;
+            if (!wordDicts) continue;
+            rawWordCount += wordDicts.count;
 
-            NSDictionary *owner = nil;
-            double ownerOverlap = 0;
-            NSUInteger overlappingClipCount = 0;
-            for (NSDictionary *clipInfo in transcribableClips) {
-                double clipStart = [clipInfo[@"timelineStart"] doubleValue];
-                double clipDuration = [clipInfo[@"duration"] doubleValue];
-                double wordTimeOffset = clipInfo[@"wordTimeOffset"]
-                    ? [clipInfo[@"wordTimeOffset"] doubleValue] : 0;
-                double audibleDuration = clipInfo[@"transcribeDuration"]
-                    ? [clipInfo[@"transcribeDuration"] doubleValue]
-                    : MAX(0, clipDuration - wordTimeOffset);
-                double audibleStart = clipStart + wordTimeOffset;
-                double audibleEnd = MIN(clipStart + clipDuration, audibleStart + audibleDuration);
-                double overlap = MIN(wordEnd, audibleEnd) - MAX(wordStart, audibleStart);
-                if (overlap > 0) {
-                    overlappingClipCount++;
-                    if (overlap > ownerOverlap) {
-                        ownerOverlap = overlap;
-                        owner = clipInfo;
-                    }
+            int64_t chunkStartSample = [chunk[@"startSample"] longLongValue];
+            int64_t chunkSampleCount = [chunk[@"sampleCount"] longLongValue];
+            int64_t chunkEndSample = chunkStartSample + chunkSampleCount;
+            int64_t coreStartSample = chunkIndex == 0
+                ? chunkStartSample : MIN(chunkEndSample, chunkStartSample + halfOverlapSamples);
+            int64_t coreEndSample = chunkIndex + 1 == renderedChunkInfos.count
+                ? chunkEndSample : MAX(coreStartSample, chunkEndSample - halfOverlapSamples);
+
+            for (NSDictionary *wd in wordDicts) {
+                double localStart = [wd[@"startTime"] doubleValue];
+                double localEnd = [wd[@"endTime"] doubleValue];
+                if (!isfinite(localStart) || localStart < 0) continue;
+                if (!isfinite(localEnd) || localEnd <= localStart) {
+                    localEnd = localStart + [self captionFrameDurationSeconds];
                 }
-            }
-            if (overlappingClipCount > 1) boundarySpanningWords++;
 
-            SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-            word.text = wd[@"word"] ?: @"";
-            word.startTime = wordStart;
-            word.endTime = wordEnd;
-            word.duration = wordEnd - wordStart;
-            word.confidence = [wd[@"confidence"] doubleValue];
-            if (owner) {
-                double clipStart = [owner[@"timelineStart"] doubleValue];
-                double wordTimeOffset = owner[@"wordTimeOffset"]
-                    ? [owner[@"wordTimeOffset"] doubleValue] : 0;
-                double relativeStart = MAX(0, wordStart - (clipStart + wordTimeOffset));
-                double trimStart = [owner[@"trimStart"] doubleValue];
-                word.clipHandle = owner[@"handle"];
-                word.clipTimelineStart = clipStart;
-                word.sourceMediaOffset = trimStart;
-                word.sourceMediaTime = trimStart + relativeStart;
-                word.sourceMediaPath = [owner[@"mediaURL"] path];
+                int64_t wordStartSample = chunkStartSample +
+                    llround(localStart * renderedTimelineSampleRate);
+                int64_t wordEndSample = chunkStartSample +
+                    llround(localEnd * renderedTimelineSampleRate);
+                wordStartSample = MAX((int64_t)0, MIN(renderedTimelineSampleCount, wordStartSample));
+                wordEndSample = MAX(wordStartSample + 1,
+                    MIN(renderedTimelineSampleCount, wordEndSample));
+                int64_t midpointSample = wordStartSample +
+                    (wordEndSample - wordStartSample) / 2;
+                BOOL ownsMidpoint = midpointSample >= coreStartSample &&
+                    (chunkIndex + 1 == renderedChunkInfos.count
+                        ? midpointSample <= coreEndSample : midpointSample < coreEndSample);
+                if (!ownsMidpoint || wordStartSample >= renderedTimelineSampleCount) continue;
+
+                SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                word.text = wd[@"word"] ?: @"";
+                double absoluteStart = wordStartSample / renderedTimelineSampleRate;
+                double absoluteEnd = wordEndSample / renderedTimelineSampleRate;
+                word.startTime = absoluteStart;
+                // SpliceKitTranscriptWord's endTime getter is derived from
+                // startTime + duration. Set duration from the local endpoints;
+                // reading word.endTime before duration is assigned collapses
+                // every model word to zero width.
+                word.duration = absoluteEnd - absoluteStart;
+                word.endTime = absoluteEnd;
+                word.confidence = [wd[@"confidence"] doubleValue];
+                [allWords addObject:word];
             }
-            [allWords addObject:word];
         }
-        SpliceKit_log(@"[Captions] Continuous timeline mapping kept %lu words (%lu span edit boundaries)",
-                      (unsigned long)allWords.count, (unsigned long)boundarySpanningWords);
+        SpliceKit_log(@"[Captions][Render] Sample-clock mapping kept %lu/%lu words across %lu chunk(s); timeline %.6fs",
+                      (unsigned long)allWords.count, (unsigned long)rawWordCount,
+                      (unsigned long)renderedChunkInfos.count, renderedTimelineDuration);
     } else {
         // Non-Whisper engines still return one exact, clip-relative result per
         // manifest entry. Preserve their existing mapping behavior.
@@ -4014,9 +4614,11 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 
                 SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
                 word.text = wd[@"word"] ?: @"";
-                word.startTime = timelineStart + wordTimeOffset + startTime;
-                word.endTime = timelineStart + wordTimeOffset + endTime;
-                word.duration = word.endTime - word.startTime;
+                double absoluteStart = timelineStart + wordTimeOffset + startTime;
+                double absoluteEnd = timelineStart + wordTimeOffset + endTime;
+                word.startTime = absoluteStart;
+                word.duration = absoluteEnd - absoluteStart;
+                word.endTime = absoluteEnd;
                 word.confidence = [wd[@"confidence"] doubleValue];
                 word.clipHandle = clipInfo[@"handle"];
                 word.clipTimelineStart = timelineStart;
@@ -5465,6 +6067,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     NSString *debugPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
         @"splicekit_captions_native_debug.json"];
     NSMutableArray<NSMutableDictionary *> *segmentDebug = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *expectedTitleFrameRanges = [NSMutableArray array];
     NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     NSMutableDictionary *debugInfo = [@{
         @"mode": @"nativeStorylinePasteboard",
@@ -5657,6 +6260,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                 }
 
                 ((void (*)(id, SEL, id))objc_msgSend)(storyline, addContainedSel, generator);
+                [expectedTitleFrameRanges addObject:@{
+                    @"startFrames": @(startFrames),
+                    @"endFrames": @(endFrames),
+                }];
                 cursorFrames = startFrames + durationFrames;
                 segInfo[@"cursorFramesAfter"] = @(cursorFrames);
                 segInfo[@"status"] = @"added";
@@ -5818,6 +6425,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     __block NSUInteger anchoredContainerCount = 0;
     __block NSUInteger textAppliedCount = 0;
     __block NSUInteger textSegmentCursor = 0;
+    __block NSUInteger verifiedTimingCount = 0;
+    __block NSMutableArray<NSDictionary *> *timingMismatches = [NSMutableArray array];
 
     if (pasteHandled) {
         SpliceKit_executeOnMainThread(^{
@@ -5967,11 +6576,65 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                         }
                     }
                 }
+
+                NSArray *insertedTitles = SpliceKitCaption_collectTitlesForPersistedStorylines(seq);
+                if (insertedTitles.count != expectedTitleFrameRanges.count) {
+                    [timingMismatches addObject:@{
+                        @"reason": @"titleCount",
+                        @"expected": @(expectedTitleFrameRanges.count),
+                        @"actual": @(insertedTitles.count),
+                    }];
+                }
+                NSUInteger rangeCount = MIN(insertedTitles.count, expectedTitleFrameRanges.count);
+                double oneFrame = (double)MAX(fdN, 1) / (double)MAX(fdD, 1);
+                for (NSUInteger rangeIndex = 0; rangeIndex < rangeCount; rangeIndex++) {
+                    double actualStart = 0, actualEnd = 0;
+                    if (!SpliceKitCaption_effectiveRangeForObject(
+                            primary, insertedTitles[rangeIndex], &actualStart, &actualEnd)) {
+                        [timingMismatches addObject:@{
+                            @"reason": @"rangeUnavailable",
+                            @"index": @(rangeIndex),
+                        }];
+                        continue;
+                    }
+                    NSDictionary *expectedFrames = expectedTitleFrameRanges[rangeIndex];
+                    double expectedStart = [expectedFrames[@"startFrames"] longLongValue] * oneFrame;
+                    double expectedEnd = [expectedFrames[@"endFrames"] longLongValue] * oneFrame;
+                    double startError = fabs(actualStart - expectedStart);
+                    double endError = fabs(actualEnd - expectedEnd);
+                    if (startError > oneFrame + 1e-6 || endError > oneFrame + 1e-6) {
+                        [timingMismatches addObject:@{
+                            @"reason": @"rangeMismatch",
+                            @"index": @(rangeIndex),
+                            @"expectedStart": @(expectedStart),
+                            @"actualStart": @(actualStart),
+                            @"expectedEnd": @(expectedEnd),
+                            @"actualEnd": @(actualEnd),
+                            @"startErrorFrames": @(startError / oneFrame),
+                            @"endErrorFrames": @(endError / oneFrame),
+                        }];
+                    } else {
+                        verifiedTimingCount++;
+                    }
+                }
             } @catch (NSException *e) {
                 SpliceKit_log(@"[Captions] Post-process exception: %@\n%@",
                               e.reason, [[e callStackSymbols] componentsJoinedByString:@"\n"]);
             }
         });
+    }
+
+    BOOL timingVerificationFailed = pasteHandled && timingMismatches.count > 0;
+    if (timingVerificationFailed) {
+        SpliceKit_log(@"[Captions][Timing] Rejecting inserted captions: %@", timingMismatches);
+        SpliceKit_executeOnMainThread(^{
+            id sequence = SpliceKitCaption_currentSequence();
+            if (sequence) {
+                SpliceKitCaption_removeExistingCaptionStorylines(
+                    sequence, kSpliceKitCaptionStorylineName);
+            }
+        });
+        pasteHandled = NO;
     }
 
     SpliceKit_log(@"[Captions] Verified: %d connected titles, text='%@', fontSize=%.1f, position=%d",
@@ -5985,6 +6648,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     debugInfo[@"verifiedTitleCount"] = @(verifiedTitleCount);
     debugInfo[@"textAppliedCount"] = @(textAppliedCount);
     debugInfo[@"positionAppliedCount"] = @(positionAppliedCount);
+    debugInfo[@"verifiedTimingCount"] = @(verifiedTimingCount);
+    if (timingMismatches.count > 0) debugInfo[@"timingMismatches"] = timingMismatches;
     if (verifiedText) {
         debugInfo[@"verification"] = @{
             @"text": verifiedText,
@@ -6013,7 +6678,9 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     } mutableCopy];
 
     if (!pasteHandled) {
-        result[@"error"] = @"pasteAsConnected was not handled — captions may not be on timeline";
+        result[@"error"] = timingVerificationFailed
+            ? @"Caption timing verification failed; the incorrect caption storyline was removed."
+            : @"pasteAsConnected was not handled — captions may not be on timeline";
     }
     if (warnings.count > 0) {
         result[@"warnings"] = [warnings copy];
