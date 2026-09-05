@@ -775,6 +775,18 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
 @property (nonatomic, copy) NSString *errorMessage;
 @property (nonatomic, strong) NSDictionary *lastGenerateResult;
 
+// Re-entrancy guards: generation/transcription must never run concurrently
+// with themselves or each other (shared mutable state + FCP pasteboard races).
+@property (atomic) BOOL generationInFlight;
+@property (atomic) BOOL transcriptionInFlight;
+
+// Provenance of the most recent successful transcription — persisted alongside
+// the transcript so stale/misattributed transcripts are detectable later.
+@property (nonatomic, copy) NSString *transcriptionEngineUsed;
+@property (nonatomic, copy) NSString *transcribedAtISO;
+@property (nonatomic) double transcribedAudioDuration;
+@property (nonatomic) double transcribedAudioSampleRate;
+
 // UI
 @property (nonatomic, strong) NSPopUpButton *presetPopup;
 @property (nonatomic, strong) NSPopUpButton *enginePopup;
@@ -2139,11 +2151,19 @@ static void SpliceKit_installDragSpy(void) {
             [wordDicts addObject:SpliceKitCaption_transcriptWordToDictionary(word)];
         }
     }
-    return @{
+    NSMutableDictionary *section = [@{
         @"status": @"ready",
         @"frameRate": @(self.frameRate),
         @"words": wordDicts,
-    };
+    } mutableCopy];
+    // Provenance: which engine produced this, when, and against what audio.
+    // Without these fields a restored transcript is indistinguishable from one
+    // made against the current timeline arrangement.
+    if (self.transcriptionEngineUsed.length > 0) section[@"engine"] = self.transcriptionEngineUsed;
+    if (self.transcribedAtISO.length > 0) section[@"transcribedAt"] = self.transcribedAtISO;
+    if (self.transcribedAudioDuration > 0) section[@"audioDuration"] = @(self.transcribedAudioDuration);
+    if (self.transcribedAudioSampleRate > 0) section[@"audioSampleRate"] = @(self.transcribedAudioSampleRate);
+    return section;
 }
 
 - (void)ensurePersistedStateLoaded {
@@ -2256,7 +2276,27 @@ static void SpliceKit_installDragSpy(void) {
 
 #pragma mark - Transcription
 
+static NSString *SpliceKitCaption_isoTimestampNow(void) {
+    static NSISO8601DateFormatter *formatter;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [[NSISO8601DateFormatter alloc] init];
+    });
+    return [formatter stringFromDate:[NSDate date]];
+}
+
 - (void)transcribeTimeline {
+    // Re-entrancy guard: never stack concurrent transcriptions (they fight over
+    // mutableWords and the progress UI) and never transcribe during generation.
+    if (self.transcriptionInFlight || self.status == SpliceKitCaptionStatusTranscribing) {
+        SpliceKit_log(@"[Captions] transcribeTimeline ignored — transcription already in progress");
+        return;
+    }
+    if (self.generationInFlight || self.status == SpliceKitCaptionStatusGenerating) {
+        SpliceKit_log(@"[Captions] transcribeTimeline ignored — generation in progress");
+        return;
+    }
+    self.transcriptionInFlight = YES;
     self.status = SpliceKitCaptionStatusTranscribing;
     dispatch_async(dispatch_get_main_queue(), ^{
         self.spinner.hidden = NO;
@@ -2440,6 +2480,10 @@ static void SpliceKit_installDragSpy(void) {
 }
 
 - (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words {
+    self.transcriptionInFlight = NO;
+    // A successful run supersedes any stale error from a previous attempt —
+    // otherwise getState keeps surfacing the old failure forever.
+    self.errorMessage = nil;
     NSArray<SpliceKitTranscriptWord *> *normalizedWords =
         [self normalizedCaptionWordsFromWords:words context:@"Transcriber output"];
     @synchronized (self.mutableWords) {
@@ -2468,6 +2512,7 @@ static void SpliceKit_installDragSpy(void) {
 }
 
 - (void)transcriptionFailedWithError:(NSString *)error {
+    self.transcriptionInFlight = NO;
     self.status = SpliceKitCaptionStatusError;
     self.errorMessage = error;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -4109,6 +4154,13 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 - (void)performCaptionTranscription {
     NSString *engineID = [self currentEngineID];
 
+    // Provenance: recorded up-front so a completed transcript always carries
+    // which engine produced it and when the run began.
+    self.transcriptionEngineUsed = engineID;
+    self.transcribedAtISO = SpliceKitCaption_isoTimestampNow();
+    self.transcribedAudioDuration = 0;
+    self.transcribedAudioSampleRate = 0;
+
     if ([engineID isEqualToString:@"appleSpeech"]) {
         SpliceKit_log(@"[Captions] Starting transcription with engine: Apple Speech");
         [self performAppleSpeechCaptionTranscription];
@@ -4277,6 +4329,8 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
             [self transcriptionFailedWithError:assemblyError ?: @"Could not prepare timeline audio for transcription."];
             return;
         }
+        self.transcribedAudioDuration = renderedTimelineDuration;
+        self.transcribedAudioSampleRate = renderedTimelineSampleRate;
         renderedChunkInfos = [self sampleAlignedWhisperChunksForURL:continuousTimelineAudioURL
                                                           sampleRate:renderedTimelineSampleRate
                                                          sampleCount:renderedTimelineSampleCount];
@@ -4678,6 +4732,17 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 #pragma mark - Word Grouping
 
 - (void)regroupSegments {
+    // Don't let an RPC-driven regroup (captions.setGrouping) swap segments out
+    // from under an in-flight generation — the build loop indexes segments by
+    // position and would produce titles inconsistent with its expectations.
+    if (self.generationInFlight) {
+        SpliceKit_log(@"[Captions] regroupSegments skipped — generation in flight");
+        return;
+    }
+    [self regroupSegmentsForcing:YES];
+}
+
+- (void)regroupSegmentsForcing:(BOOL)force {
     NSMutableArray<SpliceKitCaptionSegment *> *segments = [NSMutableArray array];
     NSArray *words = nil;
     @synchronized (self.mutableWords) {
@@ -4778,19 +4843,25 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 
 #pragma mark - FCPXML Generation
 
-- (void)detectTimelineProperties {
-    // Detect frame rate and resolution from the active timeline
+- (BOOL)detectTimelinePropertiesWithError:(NSString **)errorOut {
+    if (errorOut) *errorOut = nil;
+
+    // Detect frame rate and resolution from the active timeline.
+    // Frame duration is REQUIRED for all caption frame math — if it cannot be
+    // detected we must fail rather than silently use stale/default values.
     id timelineModule = SpliceKit_getActiveTimelineModule();
     if (!timelineModule) {
         SpliceKit_log(@"[Captions] detectTimelineProperties: no active timeline module");
-        return;
+        if (errorOut) *errorOut = @"No active timeline module — open a project first";
+        return NO;
     }
 
     SEL seqSel = NSSelectorFromString(@"sequence");
     id sequence = ((id (*)(id, SEL))objc_msgSend)(timelineModule, seqSel);
     if (!sequence) {
         SpliceKit_log(@"[Captions] detectTimelineProperties: no sequence");
-        return;
+        if (errorOut) *errorOut = @"Active timeline has no sequence";
+        return NO;
     }
 
     // Frame duration — CMTime is a 24-byte struct (value:8 + timescale:4 + flags:4 + epoch:8)
@@ -4817,6 +4888,14 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
         }
     }
 
+    if (self.fdNum <= 0 || self.fdDen <= 0 || self.frameRate <= 0 ||
+        !isfinite(self.frameRate)) {
+        SpliceKit_log(@"[Captions] detectTimelineProperties: invalid frame duration (%d/%d)",
+                      self.fdNum, self.fdDen);
+        if (errorOut) *errorOut = @"Could not detect the timeline's frame duration — captions need exact frame math";
+        return NO;
+    }
+
     // Resolution — NSSize is 16 bytes (2 x double), fits in registers on ARM64
     SEL resSel = NSSelectorFromString(@"renderSize");
     if ([sequence respondsToSelector:resSel]) {
@@ -4839,6 +4918,7 @@ static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *mod
 
     SpliceKit_log(@"[Captions] Timeline: %dx%d @ %.2f fps (fd=%d/%d)",
                   self.videoWidth, self.videoHeight, self.frameRate, self.fdNum, self.fdDen);
+    return YES;
 }
 
 static NSString *SpliceKitCaption_durRational(double seconds, int fdNum, int fdDen) {
@@ -5788,6 +5868,269 @@ static NSArray *SpliceKitCaption_collectTitlesForPersistedStorylines(id sequence
     return titles;
 }
 
+#pragma mark - Caption Insert Robustness Helpers
+
+// Pointer-identity containment (FFAnchoredCollection may override isEqual:,
+// so NSSet membership is not reliable for distinguishing storylines).
+static BOOL SpliceKitCaption_arrayContainsPointer(NSArray *array, id object) {
+    if (!object) return NO;
+    void *objPtr = (__bridge void *)object;
+    for (id candidate in array) {
+        if ((__bridge void *)candidate == objPtr) return YES;
+    }
+    return NO;
+}
+
+// All anchored collection objects on the sequence (regardless of name).
+// Used to diff pre-paste vs post-paste state so we only ever remove
+// objects we can positively attribute to SpliceKit.
+static NSArray *SpliceKitCaption_allAnchoredCollections(id sequence) {
+    id primary = SpliceKitCaption_primaryObjectForSequence(sequence);
+    if (!primary) return @[];
+
+    SEL itemsSel = NSSelectorFromString(@"containedItems");
+    NSArray *items = [primary respondsToSelector:itemsSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(primary, itemsSel)
+        : nil;
+    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return @[];
+
+    SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
+    NSMutableArray *collections = [NSMutableArray array];
+    for (id item in items) {
+        if (![item respondsToSelector:anchoredSel]) continue;
+        id anchoredRaw = ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel);
+        NSArray *anchored = nil;
+        if ([anchoredRaw isKindOfClass:[NSSet class]]) {
+            anchored = [(NSSet *)anchoredRaw allObjects];
+        } else if ([anchoredRaw isKindOfClass:[NSArray class]]) {
+            anchored = anchoredRaw;
+        }
+        for (id anchoredObject in anchored) {
+            NSString *className = NSStringFromClass([anchoredObject class]) ?: @"";
+            if ([className containsString:@"Collection"]) {
+                [collections addObject:anchoredObject];
+            }
+        }
+    }
+    return collections;
+}
+
+// Snapshot of existing SpliceKit caption storyline objects (by display name).
+static NSArray *SpliceKitCaption_spliceKitStorylineObjects(id sequence) {
+    SEL displayNameSel = NSSelectorFromString(@"displayName");
+    NSMutableArray *matches = [NSMutableArray array];
+    for (id collection in SpliceKitCaption_allAnchoredCollections(sequence)) {
+        @try {
+            if (![collection respondsToSelector:displayNameSel]) continue;
+            id name = ((id (*)(id, SEL))objc_msgSend)(collection, displayNameSel);
+            if (SpliceKitCaption_storylineNameMatches(
+                    [name isKindOfClass:[NSString class]] ? name : @"")) {
+                [matches addObject:collection];
+            }
+        } @catch (NSException *e) {}
+    }
+    return matches;
+}
+
+static NSUInteger SpliceKitCaption_removeSpecificStorylines(id sequence, NSArray *targets) {
+    if (targets.count == 0) return 0;
+    id primary = SpliceKitCaption_primaryObjectForSequence(sequence);
+    if (!primary) return 0;
+
+    SEL itemsSel = NSSelectorFromString(@"containedItems");
+    NSArray *items = [primary respondsToSelector:itemsSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(primary, itemsSel)
+        : nil;
+    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return 0;
+
+    NSUInteger removed = 0;
+    SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
+    SEL removeAnchoredItemsSel = NSSelectorFromString(@"removeAnchoredItemsObject:");
+    SEL removeAnchoredSel = NSSelectorFromString(@"removeAnchoredObject:");
+
+    for (id item in items) {
+        if (![item respondsToSelector:anchoredSel]) continue;
+        id anchoredRaw = ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel);
+        NSArray *anchored = nil;
+        if ([anchoredRaw isKindOfClass:[NSSet class]]) {
+            anchored = [(NSSet *)anchoredRaw allObjects];
+        } else if ([anchoredRaw isKindOfClass:[NSArray class]]) {
+            anchored = anchoredRaw;
+        }
+
+        for (id anchoredObject in anchored) {
+            if (!SpliceKitCaption_arrayContainsPointer(targets, anchoredObject)) continue;
+            @try {
+                if ([item respondsToSelector:removeAnchoredItemsSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(item, removeAnchoredItemsSel, anchoredObject);
+                    removed++;
+                } else if ([item respondsToSelector:removeAnchoredSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(item, removeAnchoredSel, anchoredObject);
+                    removed++;
+                }
+            } @catch (NSException *e) {
+                SpliceKit_log(@"[Captions][Native] Failed to remove storyline %@: %@",
+                              SpliceKitCaption_describeObject(anchoredObject), e.reason);
+            }
+        }
+    }
+    return removed;
+}
+
+// Titles under SpliceKit-named storylines, EXCLUDING any storyline whose
+// object is in excludeCollections (pointer identity — used to ignore pre-existing
+// caption storylines when processing a freshly pasted one). Returns dicts:
+// {title, start, end} sorted by start time. Frame-range based matching replaces
+// the old enumeration-order cursor, which depended on unordered NSSet iteration.
+static NSArray *SpliceKitCaption_newTitleInfos(id sequence,
+                                               id primary,
+                                               NSArray *excludeCollections) {
+    id itemsPrimary = primary ?: SpliceKitCaption_primaryObjectForSequence(sequence);
+    if (!itemsPrimary) return @[];
+
+    SEL itemsSel = NSSelectorFromString(@"containedItems");
+    NSArray *items = [itemsPrimary respondsToSelector:itemsSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(itemsPrimary, itemsSel)
+        : nil;
+    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return @[];
+
+    SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
+    SEL displayNameSel = NSSelectorFromString(@"displayName");
+    SEL containedSel = NSSelectorFromString(@"containedItems");
+    NSMutableArray<NSDictionary *> *infos = [NSMutableArray array];
+
+    for (id item in items) {
+        if (![item respondsToSelector:anchoredSel]) continue;
+        id anchoredRaw = ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel);
+        NSArray *anchored = nil;
+        if ([anchoredRaw isKindOfClass:[NSSet class]]) {
+            anchored = [(NSSet *)anchoredRaw allObjects];
+        } else if ([anchoredRaw isKindOfClass:[NSArray class]]) {
+            anchored = anchoredRaw;
+        }
+
+        for (id anchoredObject in anchored) {
+            NSString *className = NSStringFromClass([anchoredObject class]) ?: @"";
+            if (![className containsString:@"Collection"]) continue;
+            if (SpliceKitCaption_arrayContainsPointer(excludeCollections, anchoredObject)) continue;
+
+            NSString *displayName = nil;
+            @try {
+                if ([anchoredObject respondsToSelector:displayNameSel]) {
+                    id name = ((id (*)(id, SEL))objc_msgSend)(anchoredObject, displayNameSel);
+                    if ([name isKindOfClass:[NSString class]]) displayName = name;
+                }
+            } @catch (NSException *e) {}
+            if (!SpliceKitCaption_storylineNameMatches(displayName)) continue;
+
+            NSArray *contained = [anchoredObject respondsToSelector:containedSel]
+                ? ((id (*)(id, SEL))objc_msgSend)(anchoredObject, containedSel)
+                : nil;
+            if (![contained isKindOfClass:[NSArray class]]) continue;
+
+            for (id title in contained) {
+                if (!SpliceKitCaption_isGeneratorTitleObject(title)) continue;
+                double startSeconds = 0, endSeconds = 0;
+                if (!SpliceKitCaption_effectiveRangeForObject(
+                        itemsPrimary, title, &startSeconds, &endSeconds)) {
+                    continue;
+                }
+                [infos addObject:@{
+                    @"title": title,
+                    @"start": @(startSeconds),
+                    @"end": @(endSeconds),
+                }];
+            }
+        }
+    }
+
+    [infos sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double as = [a[@"start"] doubleValue], bs = [b[@"start"] doubleValue];
+        if (as < bs) return NSOrderedAscending;
+        if (as > bs) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return infos;
+}
+
+#pragma mark - Clipboard Backup
+
+// Library document's undo manager. Same path as SpliceKitServer's
+// SpliceKit_getUndoManager: PEAppController delegate -> _targetLibrary ->
+// libraryDocument -> undoManager (with a copyActiveLibraries fallback).
+static id SpliceKitCaption_undoManager(void) {
+    id delegate = [[NSApplication sharedApplication] delegate];
+    SEL libSel = NSSelectorFromString(@"_targetLibrary");
+    id library = nil;
+    if ([delegate respondsToSelector:libSel]) {
+        library = ((id (*)(id, SEL))objc_msgSend)(delegate, libSel);
+    }
+    if (!library) {
+        id libs = ((id (*)(id, SEL))objc_msgSend)(
+            objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+        if ([libs isKindOfClass:[NSArray class]] && [(NSArray *)libs count] > 0) {
+            library = [(NSArray *)libs firstObject];
+        }
+    }
+    if (!library) return nil;
+
+    SEL docSel = NSSelectorFromString(@"libraryDocument");
+    if (![library respondsToSelector:docSel]) return nil;
+    id doc = ((id (*)(id, SEL))objc_msgSend)(library, docSel);
+    if (!doc) return nil;
+
+    SEL umSel = NSSelectorFromString(@"undoManager");
+    if (![doc respondsToSelector:umSel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(doc, umSel);
+}
+
+// Snapshot every pasteboard item's typed data so generation can restore the
+// user's clipboard when it finishes (generation overwrites the general
+// pasteboard with its native storyline payload).
+static NSArray *SpliceKitCaption_savedPasteboardContents(NSPasteboard *pb) {
+    NSMutableArray *savedItems = [NSMutableArray array];
+    @try {
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            NSMutableDictionary *itemData = [NSMutableDictionary dictionary];
+            for (NSString *type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (data) itemData[type] = data;
+            }
+            if (itemData.count > 0) [savedItems addObject:itemData];
+        }
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Captions][Native] Clipboard snapshot failed: %@", e.reason);
+    }
+    return savedItems;
+}
+
+// Returns number of types successfully restored; best-effort — lazily-provided
+// (promised) data cannot be re-serialized and is silently skipped.
+static NSUInteger SpliceKitCaption_restorePasteboardContents(NSPasteboard *pb, NSArray *savedItems) {
+    if (savedItems.count == 0) return 0;
+    @try {
+        [pb clearContents];
+        NSUInteger restoredTypes = 0;
+        NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray array];
+        for (NSDictionary *itemData in savedItems) {
+            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+            for (NSString *type in itemData) {
+                if ([item setData:itemData[type] forType:type]) restoredTypes++;
+                else SpliceKit_log(@"[Captions][Native] Clipboard restore skipped type %@", type);
+            }
+            [items addObject:item];
+        }
+        [pb writeObjects:items];
+        SpliceKit_log(@"[Captions][Native] Clipboard restored (%lu types across %lu item(s))",
+                      (unsigned long)restoredTypes, (unsigned long)savedItems.count);
+        return restoredTypes;
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Captions][Native] Clipboard restore failed: %@", e.reason);
+        return 0;
+    }
+}
+
+
 static BOOL SpliceKitCaption_isGeneratorTitleObject(id obj) {
     if (!obj) return NO;
     NSString *className = NSStringFromClass([obj class]) ?: @"";
@@ -6357,20 +6700,54 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     __block NSString *pasteTarget = nil;
     __block NSArray *pasteboardTypes = nil;
     __block NSUInteger removedExistingCaptionCollections = 0;
+    __block NSInteger baselineTitleCount = 0;
+    __block NSArray *prePasteStorylines = nil;
 
+    // NON-DESTRUCTIVE ORDERING: snapshot existing SpliceKit storylines BEFORE
+    // pasting instead of deleting them up front. If the new paste fails we
+    // leave the user's existing captions untouched; only after the new
+    // storyline verifies do we remove the old ones.
     SpliceKit_executeOnMainThread(^{
         id sequence = SpliceKitCaption_currentSequence();
         if (!sequence) return;
-        removedExistingCaptionCollections += SpliceKitCaption_removeExistingCaptionStorylines(
-            sequence, SpliceKitLegacyCaptionStorylineName());
-        removedExistingCaptionCollections += SpliceKitCaption_removeExistingCaptionStorylines(
-            sequence, kSpliceKitCaptionStorylineName);
-        if (removedExistingCaptionCollections > 0) {
-            SpliceKit_log(@"[Captions][Native] Removed %lu existing caption storyline(s) before paste",
-                          (unsigned long)removedExistingCaptionCollections);
+        prePasteStorylines = SpliceKitCaption_spliceKitStorylineObjects(sequence);
+        // Baseline title count so the post-paste wait can detect NEW titles
+        // even when old caption storylines are already present.
+        baselineTitleCount = (NSInteger)SpliceKitCaption_collectTitlesForPersistedStorylines(sequence).count;
+        SpliceKit_log(@"[Captions][Native] Pre-paste: %lu existing SpliceKit storyline(s), %ld existing titles",
+                      (unsigned long)prePasteStorylines.count, baselineTitleCount);
+    });
+
+    // Save the user's clipboard — generation overwrites the general pasteboard.
+    __block NSArray *savedClipboard = nil;
+    SpliceKit_executeOnMainThread(^{
+        savedClipboard = SpliceKitCaption_savedPasteboardContents([NSPasteboard generalPasteboard]);
+        if (savedClipboard.count > 0) {
+            SpliceKit_log(@"[Captions][Native] Saved %lu clipboard item(s) before overwrite",
+                          (unsigned long)savedClipboard.count);
         }
     });
-    debugInfo[@"removedExistingCaptionCollections"] = @(removedExistingCaptionCollections);
+
+    // Wrap every timeline mutation (paste, text/position application, old-storyline
+    // removal, rollback) in ONE undo group, so a bad batch is a single Cmd+Z away.
+    __block BOOL undoGroupOpened = NO;
+    SpliceKit_executeOnMainThread(^{
+        id um = SpliceKitCaption_undoManager();
+        if (!um) return;
+        SEL beginSel = NSSelectorFromString(@"beginUndoGrouping");
+        if (![um respondsToSelector:beginSel]) return;
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(um, beginSel);
+            undoGroupOpened = YES;
+            SEL nameSel = NSSelectorFromString(@"setActionName:");
+            if ([um respondsToSelector:nameSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(um, nameSel, @"SpliceKit Captions");
+            }
+            SpliceKit_log(@"[Captions][Native] Undo group opened");
+        } @catch (NSException *e) {
+            SpliceKit_log(@"[Captions][Native] Failed to open undo group: %@", e.reason);
+        }
+    });
 
     // Write native pasteboard data, seek to start, then paste as a connected storyline.
     SpliceKit_executeOnMainThread(^{
@@ -6399,23 +6776,54 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                                                    to:nil from:nil];
     });
 
-    [NSThread sleepForTimeInterval:0.2];
+    // POLL-BASED INSERT: issue pasteAnchored, then poll the timeline model for
+    // the new titles to appear (instead of blind fixed sleeps). Retry the paste
+    // once if nothing landed; give up after the timeout window.
+    const NSTimeInterval kPasteSettleTimeout = 8.0;
+    const NSInteger kMaxPasteAttempts = 2;
+    NSDate *pasteDeadline = [NSDate dateWithTimeIntervalSinceNow:kPasteSettleTimeout];
+    NSInteger pasteAttempts = 0;
+    __block NSInteger visibleTitleCount = baselineTitleCount;
 
-    SpliceKit_executeOnMainThread(^{
-        pasteHandled = [[NSApplication sharedApplication]
-            sendAction:NSSelectorFromString(@"pasteAnchored:")
-                    to:nil from:nil];
-    });
+    while (YES) {
+        [NSThread sleepForTimeInterval:0.2];
 
-    [NSThread sleepForTimeInterval:0.6];
+        SpliceKit_executeOnMainThread(^{
+            id sequence = SpliceKitCaption_currentSequence();
+            visibleTitleCount = sequence
+                ? (NSInteger)SpliceKitCaption_collectTitlesForPersistedStorylines(sequence).count
+                : baselineTitleCount;
+        });
 
-    SpliceKit_log(@"[Captions] Paste as connected: %@", pasteHandled ? @"YES" : @"NO");
-    if (!pasteHandled) {
-        SpliceKit_log(@"[Captions][Native] pasteAnchored returned NO. Pasteboard types at paste time=%@ target=%@",
-                      pasteboardTypes ?: @[], pasteTarget ?: @"(nil)");
+        if (visibleTitleCount > baselineTitleCount) break;
+        if ([pasteDeadline timeIntervalSinceNow] <= 0) break;
+
+        if (pasteAttempts < kMaxPasteAttempts) {
+            pasteAttempts++;
+            SpliceKit_executeOnMainThread(^{
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                if (![pb types] || [pb.types count] == 0) {
+                    // Something cleared our payload between attempts
+                    [pb setData:nativePasteboardData forType:@"com.apple.flexo.proFFPasteboardUTI"];
+                }
+                id target = [[NSApplication sharedApplication]
+                    targetForAction:NSSelectorFromString(@"pasteAnchored:") to:nil from:nil];
+                pasteTarget = SpliceKitCaption_describeObject(target);
+                pasteHandled = [[NSApplication sharedApplication]
+                    sendAction:NSSelectorFromString(@"pasteAnchored:")
+                            to:nil
+                        from:nil];
+            });
+            SpliceKit_log(@"[Captions][Native] pasteAnchored attempt %ld handled=%@ target=%@",
+                          (long)pasteAttempts, pasteHandled ? @"YES" : @"NO", pasteTarget ?: @"(nil)");
+        }
     }
 
-    [NSThread sleepForTimeInterval:0.3];
+    if (!pasteHandled && visibleTitleCount <= baselineTitleCount) {
+        SpliceKit_log(@"[Captions][Native] pasteAnchored not handled after %ld attempt(s); "
+                      @"pasteboard types=%@ target=%@",
+                      (long)pasteAttempts, pasteboardTypes ?: @[], pasteTarget ?: @"(nil)");
+    }
     __block int verifiedTitleCount = 0;
     __block int positionAppliedCount = 0;
     __block NSString *verifiedText = nil;
@@ -6424,11 +6832,21 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     __block NSUInteger primaryItemCount = 0;
     __block NSUInteger anchoredContainerCount = 0;
     __block NSUInteger textAppliedCount = 0;
-    __block NSUInteger textSegmentCursor = 0;
     __block NSUInteger verifiedTimingCount = 0;
     __block NSMutableArray<NSDictionary *> *timingMismatches = [NSMutableArray array];
 
-    if (pasteHandled) {
+    BOOL titlesLanded = pasteHandled || visibleTitleCount > baselineTitleCount;
+
+    // ESCALATION: paste reported handled (or a paste attempt was made) but no
+    // new titles appeared — treat as failure, not warning.
+    if (!titlesLanded && pasteAttempts > 0) {
+        NSString *failure = @"No new caption titles appeared on the timeline after pasting";
+        [warnings addObject:failure];
+        SpliceKit_log(@"[Captions][Native] %@", failure);
+        pasteHandled = NO;
+    }
+
+    if (titlesLanded) {
         SpliceKit_executeOnMainThread(^{
             @try {
                 id tm = SpliceKit_getActiveTimelineModule();
@@ -6440,11 +6858,9 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                 NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primary, NSSelectorFromString(@"containedItems"));
                 if (![items isKindOfClass:[NSArray class]]) return;
                 primaryItemCount = items.count;
-                SpliceKit_log(@"[Captions][Native] Post-paste primary containedItems=%lu",
-                              (unsigned long)items.count);
 
+                SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
                 for (id item in items) {
-                    SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
                     if (![item respondsToSelector:anchoredSel]) continue;
                     id anchoredRaw = ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel);
                     NSArray *anchored = nil;
@@ -6452,95 +6868,142 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                         anchored = [(NSSet *)anchoredRaw allObjects];
                     else if ([anchoredRaw isKindOfClass:[NSArray class]])
                         anchored = anchoredRaw;
-                    if (!anchored || anchored.count == 0) continue;
-                    anchoredContainerCount += anchored.count;
-                    SpliceKit_log(@"[Captions][Native] Item %@ has %lu anchored items",
-                                  SpliceKitCaption_describeObject(item),
-                                  (unsigned long)anchored.count);
+                    if (anchored) anchoredContainerCount += anchored.count;
+                }
+                SpliceKit_log(@"[Captions][Native] Post-paste primary containedItems=%lu anchoredContainers=%lu",
+                              (unsigned long)primaryItemCount, (unsigned long)anchoredContainerCount);
 
-                    for (id conn in anchored) {
-                        // Connected item may be a storyline (FFAnchoredCollection)
-                        // containing titles, or an individual title. Collect all
-                        // titles to process.
-                        NSMutableArray *titlesToProcess = [NSMutableArray array];
-                        SEL containedSel = NSSelectorFromString(@"containedItems");
-                        if ([conn respondsToSelector:containedSel]) {
-                            NSArray *contained = ((id (*)(id, SEL))objc_msgSend)(conn, containedSel);
-                            if ([contained isKindOfClass:[NSArray class]]) {
-                                SpliceKit_log(@"[Captions][Native] Connected container %@ contains %lu items",
-                                              SpliceKitCaption_describeObject(conn),
-                                              (unsigned long)contained.count);
-                                for (id sub in contained) {
-                                    if (SpliceKitCaption_isGeneratorTitleObject(sub)) {
-                                        [titlesToProcess addObject:sub];
-                                    }
-                                }
+                // Collect NEW storyline titles only — pre-existing storylines are
+                // excluded by pointer identity from the pre-paste snapshot.
+                NSArray *titleInfos = SpliceKitCaption_newTitleInfos(seq, primary, prePasteStorylines);
+                verifiedTitleCount = (int)titleInfos.count;
+
+                double oneFrame = (double)MAX(fdN, 1) / (double)MAX(fdD, 1);
+                double tolerance = oneFrame + 1e-6;
+                NSUInteger expectedCount = expectedTitleFrameRanges.count;
+                NSMutableArray<NSNumber *> *expectedStarts = [NSMutableArray arrayWithCapacity:expectedCount];
+                NSMutableArray<NSNumber *> *expectedEnds = [NSMutableArray arrayWithCapacity:expectedCount];
+                for (NSDictionary *expectedFrames in expectedTitleFrameRanges) {
+                    [expectedStarts addObject:@([expectedFrames[@"startFrames"] longLongValue] * oneFrame)];
+                    [expectedEnds addObject:@([expectedFrames[@"endFrames"] longLongValue] * oneFrame)];
+                }
+
+                // RANGE-BASED MATCHING: pair each expected entry with the closest
+                // unmatched inserted title within tolerance. anchoredItems comes
+                // from unordered NSSets, so enumeration order must never be used
+                // to map titles to expectations.
+                NSMutableDictionary<NSNumber *, NSNumber *> *matchForExpected = [NSMutableDictionary dictionary];
+                NSMutableIndexSet *matchedActual = [NSMutableIndexSet indexSet];
+                for (NSUInteger i = 0; i < expectedCount; i++) {
+                    double expStart = expectedStarts[i].doubleValue;
+                    double expEnd = expectedEnds[i].doubleValue;
+                    double bestDist = INFINITY;
+                    NSInteger bestJ = -1;
+                    for (NSUInteger j = 0; j < titleInfos.count; j++) {
+                        if ([matchedActual containsIndex:j]) continue;
+                        double actStart = [titleInfos[j][@"start"] doubleValue];
+                        double actEnd = [titleInfos[j][@"end"] doubleValue];
+                        double dist = MAX(fabs(actStart - expStart), fabs(actEnd - expEnd));
+                        if (dist <= tolerance && dist < bestDist) {
+                            bestDist = dist;
+                            bestJ = (NSInteger)j;
+                        }
+                    }
+                    if (bestJ >= 0) {
+                        [matchedActual addIndex:(NSUInteger)bestJ];
+                        matchForExpected[@(i)] = @(bestJ);
+                    }
+                }
+
+                // Apply text/position per matched pair; verify timing per pair.
+                for (NSUInteger i = 0; i < expectedCount; i++) {
+                    NSNumber *matchedNumber = matchForExpected[@(i)];
+                    if (!matchedNumber) {
+                        [timingMismatches addObject:@{
+                            @"reason": @"missingTitle",
+                            @"index": @(i),
+                            @"expectedStart": expectedStarts[i],
+                            @"expectedEnd": expectedEnds[i],
+                        }];
+                        continue;
+                    }
+                    NSUInteger j = matchedNumber.unsignedIntegerValue;
+                    id title = titleInfos[j][@"title"];
+                    double actualStart = [titleInfos[j][@"start"] doubleValue];
+                    double actualEnd = [titleInfos[j][@"end"] doubleValue];
+
+                    NSDictionary *entry = (i < runtimeEntries.count) ? runtimeEntries[i] : nil;
+                    NSString *expectedText = entry[@"text"];
+                    NSNumber *activeWordIndex = entry[@"activeWordIndex"];
+                    NSArray *displayWords = [entry[@"words"] isKindOfClass:[NSArray class]] ? entry[@"words"] : nil;
+
+                    // Reload Motion template so channel edits stick
+                    @try {
+                        SEL effectSel = NSSelectorFromString(@"effect");
+                        if ([title respondsToSelector:effectSel]) {
+                            id eff = ((id (*)(id, SEL))objc_msgSend)(title, effectSel);
+                            SEL reloadSel = NSSelectorFromString(@"reloadMicaDocument");
+                            if (eff && [eff respondsToSelector:reloadSel]) {
+                                ((void (*)(id, SEL))objc_msgSend)(eff, reloadSel);
                             }
                         }
-                        // If no contained items (or not a collection), only process
-                        // standalone generator titles. Skip unrelated anchored media.
-                        if (titlesToProcess.count == 0 && SpliceKitCaption_isGeneratorTitleObject(conn)) {
-                            [titlesToProcess addObject:conn];
+                    } @catch (NSException *e) {}
+
+                    if (expectedText.length > 0) {
+                        @try {
+                            BOOL didApplyText = NO;
+                            if ([activeWordIndex isKindOfClass:[NSNumber class]] && displayWords.count > 0) {
+                                NSAttributedString *highlighted =
+                                    SpliceKitCaption_makeHighlightedGeneratorAttributedStringFromWords(
+                                        displayWords, [activeWordIndex unsignedIntegerValue], s);
+                                didApplyText = SpliceKitCaption_setGeneratorAttributedText(title, highlighted);
+                            } else {
+                                didApplyText = SpliceKitCaption_setGeneratorChannelText(title, expectedText, s);
+                            }
+                            if (didApplyText) {
+                                textAppliedCount++;
+                            }
+                        } @catch (NSException *e) {
+                            SpliceKit_log(@"[Captions][Native] Failed to apply text to %@: %@",
+                                          SpliceKitCaption_describeObject(title), e.reason);
                         }
+                    }
 
-                        for (id title in titlesToProcess) {
-                            verifiedTitleCount++;
-                            NSDictionary *entry = (textSegmentCursor < runtimeEntries.count)
-                                ? runtimeEntries[textSegmentCursor]
-                                : nil;
-                            NSString *expectedText = entry[@"text"];
-                            NSNumber *activeWordIndex = entry[@"activeWordIndex"];
-                            NSArray *displayWords = [entry[@"words"] isKindOfClass:[NSArray class]] ? entry[@"words"] : nil;
-                            textSegmentCursor++;
+                    // Set position via Motion template channel hierarchy
+                    if (needsPosition) {
+                        if (SpliceKitCaption_applyGeneratorPositionYOffset(title, yOffset, YES)) {
+                            positionAppliedCount++;
+                        }
+                    }
 
-                            // Reload Motion template
-                            @try {
-                                SEL effectSel = NSSelectorFromString(@"effect");
-                                if ([title respondsToSelector:effectSel]) {
-                                    id eff = ((id (*)(id, SEL))objc_msgSend)(title, effectSel);
-                                    SEL reloadSel = NSSelectorFromString(@"reloadMicaDocument");
-                                    if (eff && [eff respondsToSelector:reloadSel]) {
-                                        ((void (*)(id, SEL))objc_msgSend)(eff, reloadSel);
-                                    }
-                                }
-                            } @catch (NSException *e) {}
+                    double expectedStart = expectedStarts[i].doubleValue;
+                    double expectedEnd = expectedEnds[i].doubleValue;
+                    double startError = fabs(actualStart - expectedStart);
+                    double endError = fabs(actualEnd - expectedEnd);
+                    if (startError > tolerance || endError > tolerance) {
+                        [timingMismatches addObject:@{
+                            @"reason": @"rangeMismatch",
+                            @"index": @(i),
+                            @"expectedStart": @(expectedStart),
+                            @"actualStart": @(actualStart),
+                            @"expectedEnd": @(expectedEnd),
+                            @"actualEnd": @(actualEnd),
+                            @"startErrorFrames": @(startError / oneFrame),
+                            @"endErrorFrames": @(endError / oneFrame),
+                        }];
+                    } else {
+                        verifiedTimingCount++;
+                    }
 
-                            if (expectedText.length > 0) {
-                                @try {
-                                    BOOL didApplyText = NO;
-                                    if ([activeWordIndex isKindOfClass:[NSNumber class]] && displayWords.count > 0) {
-	                                        NSAttributedString *highlighted =
-	                                            SpliceKitCaption_makeHighlightedGeneratorAttributedStringFromWords(
-	                                                displayWords, [activeWordIndex unsignedIntegerValue], s);
-                                        didApplyText = SpliceKitCaption_setGeneratorAttributedText(title, highlighted);
-                                    } else {
-                                        didApplyText = SpliceKitCaption_setGeneratorChannelText(title, expectedText, s);
-                                    }
-                                    if (didApplyText) {
-                                        textAppliedCount++;
-                                    }
-                                } @catch (NSException *e) {
-                                    SpliceKit_log(@"[Captions][Native] Failed to apply text to %@: %@",
-                                                  SpliceKitCaption_describeObject(title), e.reason);
-                                }
-                            }
-
-                            // Set position via Motion template channel hierarchy
-                            if (needsPosition) {
-                                if (SpliceKitCaption_applyGeneratorPositionYOffset(title, yOffset, YES)) {
-                                    positionAppliedCount++;
-                                }
-                            }
-
-                            // Verify first title only
-                            if (verifiedText) continue;
-                            @try {
-                                SEL effectSel = NSSelectorFromString(@"effect");
-                                id genEffect = [title respondsToSelector:effectSel]
-                                    ? ((id (*)(id, SEL))objc_msgSend)(title, effectSel) : nil;
-                                id cf = genEffect ? ((id (*)(id, SEL))objc_msgSend)(genEffect,
-                                    NSSelectorFromString(@"channelFolder")) : nil;
-                                if (!cf) continue;
+                    // Verify first processed title's rendered text/font
+                    if (!verifiedText) {
+                        @try {
+                            SEL effectSel = NSSelectorFromString(@"effect");
+                            id genEffect = [title respondsToSelector:effectSel]
+                                ? ((id (*)(id, SEL))objc_msgSend)(title, effectSel) : nil;
+                            id cf = genEffect ? ((id (*)(id, SEL))objc_msgSend)(genEffect,
+                                NSSelectorFromString(@"channelFolder")) : nil;
+                            if (cf) {
                                 Class chTextClass = objc_getClass("CHChannelText");
                                 NSMutableArray *stack = [NSMutableArray arrayWithObject:cf];
                                 while (stack.count > 0 && !verifiedText) {
@@ -6572,50 +7035,19 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                                             [stack addObjectsFromArray:ch];
                                     }
                                 }
-                            } @catch (NSException *e) {}
-                        }
+                            }
+                        } @catch (NSException *e) {}
                     }
                 }
 
-                NSArray *insertedTitles = SpliceKitCaption_collectTitlesForPersistedStorylines(seq);
-                if (insertedTitles.count != expectedTitleFrameRanges.count) {
+                // Inserted titles we could not account for
+                for (NSUInteger j = 0; j < titleInfos.count; j++) {
+                    if ([matchedActual containsIndex:j]) continue;
                     [timingMismatches addObject:@{
-                        @"reason": @"titleCount",
-                        @"expected": @(expectedTitleFrameRanges.count),
-                        @"actual": @(insertedTitles.count),
+                        @"reason": @"unexpectedTitle",
+                        @"actualStart": titleInfos[j][@"start"],
+                        @"actualEnd": titleInfos[j][@"end"],
                     }];
-                }
-                NSUInteger rangeCount = MIN(insertedTitles.count, expectedTitleFrameRanges.count);
-                double oneFrame = (double)MAX(fdN, 1) / (double)MAX(fdD, 1);
-                for (NSUInteger rangeIndex = 0; rangeIndex < rangeCount; rangeIndex++) {
-                    double actualStart = 0, actualEnd = 0;
-                    if (!SpliceKitCaption_effectiveRangeForObject(
-                            primary, insertedTitles[rangeIndex], &actualStart, &actualEnd)) {
-                        [timingMismatches addObject:@{
-                            @"reason": @"rangeUnavailable",
-                            @"index": @(rangeIndex),
-                        }];
-                        continue;
-                    }
-                    NSDictionary *expectedFrames = expectedTitleFrameRanges[rangeIndex];
-                    double expectedStart = [expectedFrames[@"startFrames"] longLongValue] * oneFrame;
-                    double expectedEnd = [expectedFrames[@"endFrames"] longLongValue] * oneFrame;
-                    double startError = fabs(actualStart - expectedStart);
-                    double endError = fabs(actualEnd - expectedEnd);
-                    if (startError > oneFrame + 1e-6 || endError > oneFrame + 1e-6) {
-                        [timingMismatches addObject:@{
-                            @"reason": @"rangeMismatch",
-                            @"index": @(rangeIndex),
-                            @"expectedStart": @(expectedStart),
-                            @"actualStart": @(actualStart),
-                            @"expectedEnd": @(expectedEnd),
-                            @"actualEnd": @(actualEnd),
-                            @"startErrorFrames": @(startError / oneFrame),
-                            @"endErrorFrames": @(endError / oneFrame),
-                        }];
-                    } else {
-                        verifiedTimingCount++;
-                    }
                 }
             } @catch (NSException *e) {
                 SpliceKit_log(@"[Captions] Post-process exception: %@\n%@",
@@ -6623,27 +7055,83 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
             }
         });
     }
-
     BOOL timingVerificationFailed = pasteHandled && timingMismatches.count > 0;
-    if (timingVerificationFailed) {
-        SpliceKit_log(@"[Captions][Timing] Rejecting inserted captions: %@", timingMismatches);
+    BOOL insertFailed = !pasteHandled || timingVerificationFailed;
+
+    // TARGETED CLEANUP — pointer-based diffing means we only ever remove
+    // objects we can positively attribute to this generation run.
+    if (!insertFailed) {
+        // SUCCESS: only now is it safe to remove superseded caption storylines.
         SpliceKit_executeOnMainThread(^{
             id sequence = SpliceKitCaption_currentSequence();
-            if (sequence) {
-                SpliceKitCaption_removeExistingCaptionStorylines(
-                    sequence, kSpliceKitCaptionStorylineName);
+            if (!sequence) return;
+            removedExistingCaptionCollections =
+                SpliceKitCaption_removeSpecificStorylines(sequence, prePasteStorylines ?: @[]);
+            if (removedExistingCaptionCollections > 0) {
+                SpliceKit_log(@"[Captions][Native] Removed %lu superseded caption storyline(s) after successful paste",
+                              (unsigned long)removedExistingCaptionCollections);
             }
         });
+    } else {
+        if (timingVerificationFailed) {
+            SpliceKit_log(@"[Captions][Timing] Rejecting inserted captions: %@", timingMismatches);
+        }
+        // ROLLBACK: remove ONLY newly inserted storylines (anything not in the
+        // pre-paste snapshot). The user's previous captions stay untouched.
+        __block NSUInteger rolledBackStorylines = 0;
+        SpliceKit_executeOnMainThread(^{
+            id sequence = SpliceKitCaption_currentSequence();
+            if (!sequence) return;
+            NSArray *nowCollections = SpliceKitCaption_allAnchoredCollections(sequence);
+            NSMutableArray *newCollections = [NSMutableArray array];
+            for (id collection in nowCollections) {
+                if (!SpliceKitCaption_arrayContainsPointer(prePasteStorylines ?: @[], collection)) {
+                    [newCollections addObject:collection];
+                }
+            }
+            rolledBackStorylines = SpliceKitCaption_removeSpecificStorylines(sequence, newCollections);
+            if (rolledBackStorylines > 0) {
+                SpliceKit_log(@"[Captions][Native] Rollback removed %lu newly inserted storyline(s)",
+                              (unsigned long)rolledBackStorylines);
+            }
+        });
+        debugInfo[@"rolledBackStorylineCount"] = @(rolledBackStorylines);
         pasteHandled = NO;
     }
 
-    SpliceKit_log(@"[Captions] Verified: %d connected titles, text='%@', fontSize=%.1f, position=%d",
-                  verifiedTitleCount, verifiedText ?: @"(none)", verifiedFontSize, positionAppliedCount);
+    // Close the undo group (insertion + verification edits + old-caption removal
+    // all collapse into a single undoable "SpliceKit Captions" action).
+    if (undoGroupOpened) {
+        SpliceKit_executeOnMainThread(^{
+            id um = SpliceKitCaption_undoManager();
+            SEL endSel = NSSelectorFromString(@"endUndoGrouping");
+            if (!um || ![um respondsToSelector:endSel]) return;
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(um, endSel);
+                SpliceKit_log(@"[Captions][Native] Undo group closed");
+            } @catch (NSException *e) {
+                SpliceKit_log(@"[Captions][Native] Failed to close undo group: %@", e.reason);
+            }
+        });
+    }
+
+    // RESTORE CLIPBOARD — generation is finished with the pasteboard payload.
+    if (savedClipboard.count > 0) {
+        SpliceKit_executeOnMainThread(^{
+            SpliceKitCaption_restorePasteboardContents([NSPasteboard generalPasteboard], savedClipboard);
+        });
+    }
+
+    SpliceKit_log(@"[Captions] Verified: %d connected titles (%d built), text='%@', fontSize=%.1f, position=%d, timing=%lu",
+                  verifiedTitleCount, titleCount, verifiedText ?: @"(none)", verifiedFontSize,
+                  positionAppliedCount, (unsigned long)verifiedTimingCount);
     debugInfo[@"pasteHandled"] = @(pasteHandled);
     debugInfo[@"pasteTarget"] = pasteTarget ?: @"(nil)";
+    debugInfo[@"pasteAttempts"] = @(pasteAttempts);
     if (pasteboardTypes) debugInfo[@"pasteboardTypes"] = pasteboardTypes;
     debugInfo[@"postPastePrimaryItemCount"] = @(primaryItemCount);
     debugInfo[@"postPasteAnchoredContainerCount"] = @(anchoredContainerCount);
+    debugInfo[@"prePasteExistingStorylines"] = @((prePasteStorylines).count);
     debugInfo[@"removedExistingCaptionCollections"] = @(removedExistingCaptionCollections);
     debugInfo[@"verifiedTitleCount"] = @(verifiedTitleCount);
     debugInfo[@"textAppliedCount"] = @(textAppliedCount);
@@ -6657,19 +7145,19 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
             @"fontFamily": verifiedFontFamily ?: @"unknown",
         };
     }
-    if (verifiedTitleCount == 0 && pasteHandled) {
-        NSString *warning = @"pasteAnchored returned YES but verification found zero connected titles";
-        [warnings addObject:warning];
-        SpliceKit_log(@"[Captions][Native] %@", warning);
-    }
     if (warnings.count > 0) debugInfo[@"warnings"] = warnings;
     SpliceKitCaption_writeJSONDebugFile(debugInfo, debugPath, @"native caption debug JSON");
 
+    BOOL wordHighlightMode = (s.wordByWordHighlight && s.highlightColor != nil);
+
     NSMutableDictionary *result = [@{
         @"status": pasteHandled ? @"ok" : @"error",
-        @"insertedCount": @(titleCount),
+        // Verified counts — what actually landed and processed on the timeline.
+        @"insertedCount": @(verifiedTitleCount),
+        @"builtTitleCount": @(titleCount),
+        @"wordHighlight": @(wordHighlightMode),
         @"pasteHandled": @(pasteHandled),
-        @"message": [NSString stringWithFormat:@"Added %d captions to timeline", titleCount],
+        @"message": [NSString stringWithFormat:@"Added %d captions to timeline", verifiedTitleCount],
         @"importMethod": @"nativeStorylinePasteboard",
         @"nativePasteboardPath": nativePath,
         @"nativeArchivePath": archivePath,
@@ -6679,8 +7167,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
     if (!pasteHandled) {
         result[@"error"] = timingVerificationFailed
-            ? @"Caption timing verification failed; the incorrect caption storyline was removed."
-            : @"pasteAsConnected was not handled — captions may not be on timeline";
+            ? @"Caption verification failed; the incorrect caption storyline was removed. Previous captions were preserved."
+            : @"pasteAnchored did not land any captions on the timeline. Previous captions were preserved.";
     }
     if (warnings.count > 0) {
         result[@"warnings"] = [warnings copy];
@@ -6690,6 +7178,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     }
     if (textAppliedCount > 0) {
         result[@"textAppliedCount"] = @(textAppliedCount);
+    } else if (verifiedTitleCount > 0) {
+        result[@"warning"] = @"Captions landed but text application failed for every title";
+        SpliceKit_log(@"[Captions][Native] WARNING: %@",
+                      result[@"warning"]);
     }
     if (needsPosition && positionAppliedCount > 0) {
         result[@"positionApplied"] = @(positionAppliedCount);
@@ -7267,6 +7759,40 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 // Poll a condition on the main thread. Blocks the calling (background) thread.
 // Returns YES if condition became true before timeout, NO on timeout.
 - (NSDictionary *)generateCaptions {
+    // Re-entrancy guard: two concurrent generates interleave remove/paste on
+    // FCP's timeline; generating while a transcription is in flight races on
+    // mutableWords. Reject with an explicit busy status instead.
+    @synchronized (self) {
+        if (self.generationInFlight) {
+            SpliceKit_log(@"[Captions] generateCaptions rejected — generation already in flight");
+            return @{@"status": @"busy",
+                     @"error": @"Caption generation already in progress — poll captions.getState until it finishes"};
+        }
+        if ((self.transcriptionInFlight || self.status == SpliceKitCaptionStatusTranscribing) &&
+            self.mutableWords.count == 0) {
+            SpliceKit_log(@"[Captions] generateCaptions rejected — transcription in flight");
+            return @{@"status": @"busy",
+                     @"error": @"Transcription is still in progress — poll captions.getState until status becomes ready"};
+        }
+        self.generationInFlight = YES;
+    }
+
+    NSDictionary *result = nil;
+    @try {
+        result = [self generateCaptionsInner];
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Captions] generateCaptions exception: %@\n%@",
+                      e.reason, [[e callStackSymbols] componentsJoinedByString:@"\n"]);
+        result = @{@"status": @"error",
+                   @"error": [NSString stringWithFormat:@"Caption generation failed: %@",
+                              e.reason ?: (NSString *)e.name]};
+    } @finally {
+        self.generationInFlight = NO;
+    }
+    return result ?: @{@"status": @"error", @"error": @"Caption generation returned no result"};
+}
+
+- (NSDictionary *)generateCaptionsInner {
     [self ensurePersistedStateLoaded];
     NSDictionary *editorApplyResult = [self applyTranscriptEditorTextIfNeeded];
     if (editorApplyResult[@"error"]) return editorApplyResult;
@@ -7277,13 +7803,18 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     // Auto-transcribe if no words yet
     if (self.mutableWords.count == 0) {
         SpliceKit_log(@"[Captions] Auto-transcribing timeline...");
+        // Honest status so concurrent getState callers see the real state
+        self.status = SpliceKitCaptionStatusTranscribing;
         if (self.panel) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                self.spinner.hidden = NO;
+                [self.spinner startAnimation:nil];
+                self.transcribeButton.enabled = NO;
                 self.statusLabel.stringValue = @"Transcribing timeline...";
             });
         }
 
-        // Run Parakeet transcription synchronously (we're already off main thread)
+        // Run transcription synchronously (we're already off main thread)
         [self performCaptionTranscription];
 
         // Check if transcription produced results
@@ -7309,14 +7840,22 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         });
     }
 
-    [self regroupSegments];
+    // Forced regroup: we're the generation in flight, so the public guard
+    // would bounce this call.
+    [self regroupSegmentsForcing:YES];
     if (self.mutableSegments.count == 0) {
         self.status = SpliceKitCaptionStatusError;
         self.errorMessage = @"No segments after grouping — check word timings";
         self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
         return @{@"error": @"No segments after grouping — check word timings"};
     }
-    [self detectTimelineProperties];
+    NSString *timelinePropertyError = nil;
+    if (![self detectTimelinePropertiesWithError:&timelinePropertyError]) {
+        self.status = SpliceKitCaptionStatusError;
+        self.errorMessage = timelinePropertyError;
+        self.lastGenerateResult = @{@"status": @"error", @"error": timelinePropertyError};
+        return @{@"error": timelinePropertyError};
+    }
 
     SpliceKitCaptionStyle *s = self.style;
     double totalDuration = 0;
@@ -7368,37 +7907,37 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
     NSDictionary *directResult = [self addCaptionTitlesDirectlyToTimeline];
     BOOL directOK = (directResult[@"error"] == nil);
+    // insertedCount is the VERIFIED count of titles that actually landed and
+    // were processed — not the built count.
     NSUInteger insertedCount = directResult[@"insertedCount"]
         ? [directResult[@"insertedCount"] unsignedIntegerValue]
         : 0;
     NSUInteger removedExistingCaptionCollections = directResult[@"removedExistingCaptionCollections"]
         ? [directResult[@"removedExistingCaptionCollections"] unsignedIntegerValue]
         : 0;
-    BOOL generatedWordLevelTitles = (insertedCount > (NSUInteger)titleCount &&
-                                     insertedCount == self.mutableWords.count &&
-                                     self.mutableWords.count > self.mutableSegments.count);
+    BOOL generatedWordLevelTitles = directResult[@"wordHighlight"]
+        ? [directResult[@"wordHighlight"] boolValue]
+        : NO;
+    NSUInteger expectedEntries = generatedWordLevelTitles
+        ? self.mutableWords.count
+        : (NSUInteger)titleCount;
     NSString *successMsg = nil;
-    if (generatedWordLevelTitles) {
-        successMsg = [NSString stringWithFormat:@"Added %lu word-level captions from %d grouped segments",
-                      (unsigned long)insertedCount, titleCount];
+    if (insertedCount == expectedEntries) {
+        successMsg = generatedWordLevelTitles
+            ? [NSString stringWithFormat:@"Added %lu word-level captions from %d grouped segments",
+                (unsigned long)insertedCount, titleCount]
+            : [NSString stringWithFormat:@"Added %lu captions to timeline",
+                (unsigned long)insertedCount];
     } else {
-        successMsg = insertedCount == (NSUInteger)titleCount
-            ? [NSString stringWithFormat:@"Added %lu captions to timeline", (unsigned long)insertedCount]
-            : [NSString stringWithFormat:@"Added %lu of %d captions to timeline",
-                (unsigned long)insertedCount, titleCount];
+        successMsg = [NSString stringWithFormat:@"Added %lu of %lu expected captions to timeline",
+            (unsigned long)insertedCount, (unsigned long)expectedEntries];
     }
-    if (removedExistingCaptionCollections > 0) {
-        if (generatedWordLevelTitles) {
-            successMsg = [NSString stringWithFormat:
-                @"Replaced previous captions and added %lu word-level captions from %d grouped segments",
-                (unsigned long)insertedCount, titleCount];
-        } else {
-            successMsg = insertedCount == (NSUInteger)titleCount
-                ? [NSString stringWithFormat:@"Replaced previous captions and added %lu captions to timeline",
-                    (unsigned long)insertedCount]
-                : [NSString stringWithFormat:@"Replaced previous captions and added %lu of %d captions to timeline",
-                    (unsigned long)insertedCount, titleCount];
-        }
+    if (directOK && insertedCount == 0) {
+        successMsg = @"No captions could be added — see error for details";
+    }
+    if (removedExistingCaptionCollections > 0 && directOK) {
+        successMsg = [NSString stringWithFormat:@"Replaced previous captions; %@",
+            successMsg];
     }
     NSString *statusMsg = directOK
         ? successMsg
@@ -7453,6 +7992,81 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     });
 }
 
+#pragma mark - Timing Adjustment
+
+// Affine correction of every word timestamp: t' = t * scale + offset.
+// Use ONE anchor observation to fix drift: if a word spoken at real time R
+// currently sits at whisper time W (with another known-good point near 0),
+// scale ≈ R / W and offset trims the residual. Applied times are re-normalized
+// so overlaps/ordering stay valid, regrouped, and persisted.
+- (NSDictionary *)adjustWordTimingWithScale:(double)scale offsetSeconds:(double)offsetSeconds {
+    if (self.generationInFlight || self.transcriptionInFlight) {
+        return @{@"error": @"Generation or transcription in progress — try again after it finishes"};
+    }
+    @synchronized (self.mutableWords) {
+        if (self.mutableWords.count == 0) {
+            return @{@"error": @"No words loaded — transcribe first"};
+        }
+    }
+    if (!isfinite(scale) || scale <= 0.5 || scale > 2.0) {
+        return @{@"error": @"scale must be between 0.5 and 2.0"};
+    }
+    if (!isfinite(offsetSeconds) || fabs(offsetSeconds) > 30.0) {
+        return @{@"error": @"offsetSeconds must be within ±30"};
+    }
+    if (fabs(scale - 1.0) < 1e-9 && fabs(offsetSeconds) < 1e-9) {
+        return @{@"status": @"ok", @"message": @"No-op adjustment (scale=1, offset=0)", @"wordCount": @(self.mutableWords.count)};
+    }
+
+    NSUInteger adjusted = 0;
+    double minDuration = MAX([self captionFrameDurationSeconds], 0.001);
+    @synchronized (self.mutableWords) {
+        for (SpliceKitTranscriptWord *w in self.mutableWords) {
+            double newStart = w.startTime * scale + offsetSeconds;
+            double newEnd = w.endTime * scale + offsetSeconds;
+            if (newStart < 0) {
+                newEnd -= newStart;   // preserve duration when clamping at zero
+                newStart = 0;
+            }
+            w.startTime = newStart;
+            w.endTime = MAX(newEnd, newStart + minDuration);
+            adjusted++;
+        }
+    }
+
+    // Re-normalize ordering/overlaps, then regroup + persist + refresh UI.
+    NSArray<SpliceKitTranscriptWord *> *normalized =
+        [self normalizedCaptionWordsFromWords:[self.mutableWords copy]
+                                      context:@"Timing adjustment"];
+    @synchronized (self.mutableWords) {
+        [self.mutableWords removeAllObjects];
+        [self.mutableWords addObjectsFromArray:normalized ?: @[]];
+    }
+    self.status = SpliceKitCaptionStatusReady;
+    [self regroupSegmentsForcing:YES];
+    [self persistCaptionDraftStateForCurrentSequence];
+    [self updateTranscriptEditorFromWords];
+
+    SpliceKitTranscriptWord *first = self.mutableWords.firstObject;
+    SpliceKitTranscriptWord *last = self.mutableWords.lastObject;
+    SpliceKit_log(@"[Captions] Timing adjusted: scale=%.6f offset=%+.3fs over %lu words "
+                  "(now %.3f–%.3f)",
+                  scale, offsetSeconds, (unsigned long)adjusted,
+                  first.startTime, last.endTime);
+    return @{
+        @"status": @"ok",
+        @"scale": @(scale),
+        @"offsetSeconds": @(offsetSeconds),
+        @"wordCount": @(adjusted),
+        @"segmentCount": @(self.mutableSegments.count),
+        @"firstWordStart": @(first.startTime),
+        @"lastWordEnd": @(last.endTime),
+        @"message": [NSString stringWithFormat:
+            @"Adjusted %lu words (t' = t × %.4f %+.3f s). Regenerate captions to reposition titles.",
+            adjusted, scale, offsetSeconds],
+    };
+}
+
 #pragma mark - Native Caption Generation (FFAnchoredCaption)
 
 // Generates FCPXML with <caption> elements (FCP's native subtitle objects)
@@ -7477,7 +8091,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     if (self.mutableSegments.count == 0) {
         return @{@"error": @"No segments after grouping — check word timings"};
     }
-    [self detectTimelineProperties];
+    NSString *timelinePropertyError = nil;
+    if (![self detectTimelinePropertiesWithError:&timelinePropertyError]) {
+        return @{@"error": timelinePropertyError ?: @"Could not detect timeline properties"};
+    }
 
     NSString *lang = language ?: @"en";
     NSString *fmt = format ?: @"ITT";
@@ -8019,8 +8636,21 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     state[@"style"] = [self.style toDictionary];
     state[@"transcriptText"] = [self editableTranscriptText];
 
-    if (self.errorMessage) state[@"error"] = self.errorMessage;
+    // NOTE: deliberately NOT named "error" — the RPC layer converts any result
+    // containing a top-level "error" key into a JSON-RPC error envelope, which
+    // would make getState unreadable whenever a stale errorMessage exists.
+    if (self.errorMessage) state[@"lastError"] = self.errorMessage;
     if (self.lastGenerateResult) state[@"lastGenerateResult"] = self.lastGenerateResult;
+
+    // Transcription provenance (mirrors what gets persisted per-sequence)
+    if (self.transcriptionEngineUsed.length > 0 || self.transcribedAtISO.length > 0) {
+        NSMutableDictionary *prov = [NSMutableDictionary dictionary];
+        if (self.transcriptionEngineUsed.length > 0) prov[@"engine"] = self.transcriptionEngineUsed;
+        if (self.transcribedAtISO.length > 0) prov[@"transcribedAt"] = self.transcribedAtISO;
+        if (self.transcribedAudioDuration > 0) prov[@"audioDuration"] = @(self.transcribedAudioDuration);
+        if (self.transcribedAudioSampleRate > 0) prov[@"audioSampleRate"] = @(self.transcribedAudioSampleRate);
+        state[@"transcriptProvenance"] = prov;
+    }
 
     // Segments
     NSMutableArray *segDicts = [NSMutableArray array];

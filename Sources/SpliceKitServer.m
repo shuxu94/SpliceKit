@@ -7163,15 +7163,90 @@ static NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
 
     // Run on background thread — generateCaptions touches FCP on the main thread
     // as needed, then stores the final result on the caption panel for getState.
+    //
+    // By default this remains fire-and-forget (returns immediately). Pass
+    // wait=true (optionally timeout=N seconds, default/max applied below) to
+    // block until generation finishes and get the REAL result dict — including
+    // transcription failures, build errors, paste failures, and verification
+    // data that fire-and-forget callers would otherwise miss.
+    BOOL wait = [params[@"wait"] boolValue] || [params[@"sync"] boolValue];
+    NSTimeInterval timeoutSeconds = 180.0;
+    if (params[@"timeout"]) {
+        double requested = [params[@"timeout"] doubleValue];
+        if (requested > 0) timeoutSeconds = MIN(requested, 600.0);
+    }
+
+    dispatch_semaphore_t doneSemaphore = dispatch_semaphore_create(0);
+    __block NSDictionary *generateResult = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *genResult = [panel generateCaptions];
-        SpliceKit_log(@"[Captions] Generate result: %@", genResult);
+        @try {
+            generateResult = [panel generateCaptions];
+            SpliceKit_log(@"[Captions] Generate result: %@", generateResult);
+        } @finally {
+            if (wait) dispatch_semaphore_signal(doneSemaphore);
+        }
     });
-    return @{@"status": @"ok", @"message": @"Caption generation started. Check captions.getState for results."};
+
+    if (!wait) {
+        return @{@"status": @"ok", @"message": @"Caption generation started. Check captions.getState for results."};
+    }
+
+    long waited = dispatch_semaphore_wait(doneSemaphore,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSeconds * NSEC_PER_SEC)));
+    if (waited != 0) {
+        return @{@"status": @"generating",
+                 @"message": [NSString stringWithFormat:
+                     @"Caption generation still running after %.0f s — poll captions.getState for the final result",
+                     timeoutSeconds],
+                 @"timeoutSeconds": @(timeoutSeconds)};
+    }
+    return generateResult ?: @{@"error": @"Caption generation returned no result"};
 }
 
-static NSDictionary *SpliceKit_handleCaptionsExportSRT(NSDictionary *params) {
-    NSString *path = params[@"path"];
+// Affine timing correction for the loaded transcript: t' = t*scale + offset.
+// With regenerate=true, immediately regenerates caption titles at the new
+// times (blocking like captions.generate wait=true).
+static NSDictionary *SpliceKit_handleCaptionsAdjustTiming(NSDictionary *params) {
+    id scaleP = params[@"scale"];
+    id offP = params[@"offsetSeconds"] ?: params[@"offset"];
+    if (!scaleP && !offP) {
+        return @{@"error": @"Provide scale and/or offsetSeconds (t' = t * scale + offsetSeconds)"};
+    }
+    double scale = scaleP ? [scaleP doubleValue] : 1.0;
+    double offset = offP ? [offP doubleValue] : 0.0;
+    if (scaleP && (!isfinite(scale) || scale <= 0.5 || scale > 2.0)) {
+        return @{@"error": @"scale must be between 0.5 and 2.0"};
+    }
+    if (offP && (!isfinite(offset) || fabs(offset) > 30.0)) {
+        return @{@"error": @"offsetSeconds must be within ±30"};
+    }
+
+    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+    NSDictionary *adjustResult = [panel adjustWordTimingWithScale:scale offsetSeconds:offset];
+    if (adjustResult[@"error"]) return adjustResult;
+    if (![params[@"regenerate"] boolValue]) return adjustResult;
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSDictionary *genResult = nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            genResult = [panel generateCaptions];
+        } @finally {
+            dispatch_semaphore_signal(done);
+        }
+    });
+    long waited = dispatch_semaphore_wait(done,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180.0 * NSEC_PER_SEC)));
+    if (waited != 0) {
+        return @{@"status": @"ok",
+                 @"adjustment": adjustResult,
+                 @"generate": @{@"status": @"generating",
+                                @"message": @"Still generating — poll captions.getState"}};
+    }
+    return @{@"status": @"ok", @"adjustment": adjustResult, @"generate": genResult};
+}
+
+static NSDictionary *SpliceKit_handleCaptionsExportSRT(NSDictionary *params) {    NSString *path = params[@"path"];
     if (!path) return @{@"error": @"path parameter required"};
     return [[SpliceKitCaptionPanel sharedPanel] exportSRT:path];
 }
@@ -7381,12 +7456,19 @@ static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
             }
 
             NSMutableArray *toDelete = [NSMutableArray array];
+            NSArray *stalePrefixes = @[
+                @"SpliceKit Caption Import",  // legacy captions.generate temp projects
+                @"SK Structure ",             // structure.generateCaptions temp projects
+            ];
             for (id seq in allSeqs) {
                 @try {
                     NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
                         NSSelectorFromString(@"displayName"));
-                    if ([name hasPrefix:@"SpliceKit Caption Import"]) {
-                        [toDelete addObject:seq];
+                    for (NSString *prefix in stalePrefixes) {
+                        if ([name hasPrefix:prefix]) {
+                            [toDelete addObject:seq];
+                            break;
+                        }
                     }
                 } @catch (NSException *e) {}
             }
@@ -27949,6 +28031,8 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         result = SpliceKit_handleCaptionsSetGrouping(params);
     } else if ([method isEqualToString:@"captions.generate"]) {
         result = SpliceKit_handleCaptionsGenerate(params);
+    } else if ([method isEqualToString:@"captions.adjustTiming"]) {
+        result = SpliceKit_handleCaptionsAdjustTiming(params);
     } else if ([method isEqualToString:@"captions.exportSRT"]) {
         result = SpliceKit_handleCaptionsExportSRT(params);
     } else if ([method isEqualToString:@"captions.exportTXT"]) {

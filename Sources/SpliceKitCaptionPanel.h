@@ -157,6 +157,10 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 - (NSDictionary *)exportSRT:(NSString *)outputPath;
 - (NSDictionary *)exportTXT:(NSString *)outputPath;
 
+// Timing calibration: applies t' = t * scale + offsetSeconds to every word.
+// Fix drift with one anchor observation (see docs). Re-groups and persists.
+- (NSDictionary *)adjustWordTimingWithScale:(double)scale offsetSeconds:(double)offsetSeconds;
+
 // FCPXML for export/debug (set by generateCaptions)
 @property (nonatomic, copy) NSString *generatedFCPXML;
 

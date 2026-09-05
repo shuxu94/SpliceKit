@@ -112,8 +112,86 @@ class CaptionWhisperTimingTests(unittest.TestCase):
         self.assertIn("SpliceKitCaption_frameCountForSeconds(resolvedEnd", PANEL)
         self.assertIn("expectedTitleFrameRanges", PANEL)
         self.assertIn("SpliceKitCaption_effectiveRangeForObject(", PANEL)
-        self.assertIn("startError > oneFrame + 1e-6", PANEL)
-        self.assertIn("Caption timing verification failed", PANEL)
+        # One shared frame-tolerance constant drives every timing comparison
+        self.assertIn("double tolerance = oneFrame + 1e-6;", PANEL)
+        self.assertIn("if (startError > tolerance || endError > tolerance)", PANEL)
+        # Titles are matched to expectations by frame range (greedy nearest
+        # within tolerance), never by anchoredItems enumeration order.
+        self.assertIn(
+            "NSMutableDictionary<NSNumber *, NSNumber *> *matchForExpected",
+            PANEL,
+        )
+        self.assertIn("NSMutableIndexSet *matchedActual", PANEL)
+        self.assertIn('@"reason": @"missingTitle"', PANEL)
+        self.assertIn('@"reason": @"unexpectedTitle"', PANEL)
+        # Verification failure removes the bad insert but preserves prior captions
+        self.assertIn(
+            "the incorrect caption storyline was removed. Previous captions were preserved.",
+            PANEL,
+        )
+
+    def test_caption_generation_is_non_destructive_and_self_verifying(self):
+        # Old storylines are snapshotted before paste and removed only after the
+        # new paste verifies; rollback removes ONLY newly inserted storylines.
+        self.assertIn(
+            "prePasteStorylines = SpliceKitCaption_spliceKitStorylineObjects(sequence)",
+            PANEL,
+        )
+        self.assertIn(
+            "SpliceKitCaption_removeSpecificStorylines(sequence, prePasteStorylines",
+            PANEL,
+        )
+        self.assertIn("Rollback removed %lu newly inserted storyline(s)", PANEL)
+        # Clipboard is snapshotted and restored around the pasteboard overwrite
+        self.assertIn("SpliceKitCaption_savedPasteboardContents(", PANEL)
+        self.assertIn("SpliceKitCaption_restorePasteboardContents(", PANEL)
+        # Paste is polled with retries instead of blind fixed sleeps
+        self.assertIn("kMaxPasteAttempts = 2", PANEL)
+        self.assertIn("pasteAnchored attempt %ld handled=%@", PANEL)
+        # Reported counts are VERIFIED counts, not built counts
+        self.assertIn('@(verifiedTitleCount)', PANEL)
+        self.assertIn('@(titleCount)', PANEL)  # kept as builtTitleCount context
+        # Re-entrancy guards reject concurrent generate/transcribe
+        self.assertIn("generation already in flight", PANEL)
+        self.assertIn("Transcription is still in progress", PANEL)
+        # Whole generation collapses into a single undoable action
+        self.assertIn('"SpliceKit Captions"', PANEL)
+
+    def test_server_generate_supports_synchronous_wait_and_cleanup_prefixes(self):
+        # wait=true surfaces the real generation result instead of fire-and-forget
+        self.assertIn("[params[@\"wait\"] boolValue]", SERVER)
+        self.assertIn("dispatch_semaphore_signal(doneSemaphore)", SERVER)
+        self.assertIn("poll captions.getState for the final result", SERVER)
+        # cleanup covers both legacy import projects and SK Structure temp projects
+        self.assertIn('@"SpliceKit Caption Import"', SERVER)
+        self.assertIn('@"SK Structure "', SERVER)
+
+    def test_get_state_does_not_collide_with_rpc_error_envelope(self):
+        # The server converts any result with a top-level "error" key into a
+        # JSON-RPC error envelope (-32000). getState must therefore expose its
+        # sticky errorMessage under lastError so state stays readable.
+        self.assertIn('state[@"lastError"]', PANEL)
+        self.assertNotIn('state[@"error"] = self.errorMessage', PANEL)
+
+    def test_transcript_persistence_carries_provenance(self):
+        # A restored transcript must be attributable: which engine produced it,
+        # when, and against what audio duration/rate.
+        self.assertIn('@\"transcribedAt\"', PANEL)
+        self.assertIn('@\"engine\"] = self.transcriptionEngineUsed', PANEL)
+        self.assertIn('@\"audioDuration\"', PANEL)
+        self.assertIn("@(self.transcribedAudioDuration)", PANEL)
+        self.assertIn("state[@\"transcriptProvenance\"]", PANEL)
+        # A successful transcription supersedes stale errors from prior attempts
+        self.assertIn("self.errorMessage = nil;", PANEL)
+
+    def test_timing_adjustment_endpoint_exists_and_is_bounded(self):
+        # captions.adjustTiming applies an affine correction (drift calibration)
+        self.assertIn("captions.adjustTiming", SERVER)
+        self.assertIn("adjustWordTimingWithScale", PANEL)
+        self.assertIn("t' = t * scale + offsetSeconds", SERVER)
+        # Sanity bounds on both sides
+        self.assertIn("scale <= 0.5 || scale > 2.0", PANEL)
+        self.assertIn("0.5 <= scale <= 2.0", open(str(ROOT / "mcp/server.py")).read())
 
     def test_word_duration_is_set_without_reading_derived_end_time_first(self):
         self.assertEqual(

@@ -6749,6 +6749,42 @@ def get_caption_state() -> str:
     lines.append(f"Segments: {r.get('segmentCount', 0)}")
     lines.append(f"Engine: {r.get('engine', 'unknown')}")
 
+    if r.get('error') or r.get('lastError'):
+        lines.append(f"\nError: {r.get('error') or r.get('lastError')}")
+
+    # Transcription provenance — helps spot transcripts made against an older
+    # edit of this timeline (stale word timings after clip moves/trims).
+    prov = r.get('transcriptProvenance')
+    if isinstance(prov, dict) and prov:
+        bits = []
+        if prov.get('engine'):
+            bits.append(f"engine={prov['engine']}")
+        if prov.get('transcribedAt'):
+            bits.append(f"transcribed {prov['transcribedAt']}")
+        if prov.get('audioDuration'):
+            bits.append(f"audio {float(prov['audioDuration']):.2f}s")
+        if bits:
+            lines.append(f"\nTranscript: {', '.join(bits)}")
+
+    # Surface the real result of the last captions.generate run — generation
+    # is async on the bridge, so failures only appear here.
+    lgr = r.get('lastGenerateResult')
+    if isinstance(lgr, dict):
+        lines.append(f"\nLast generate: {lgr.get('status', 'unknown')}")
+        if lgr.get('error'):
+            lines.append(f"  Error: {lgr['error']}")
+        if lgr.get('insertedCount') is not None:
+            lines.append(f"  Verified titles inserted: {lgr['insertedCount']}")
+            built = lgr.get('builtTitleCount')
+            if built is not None and built != lgr['insertedCount']:
+                lines.append(f"  Built: {built}")
+        if lgr.get('verification'):
+            v = lgr['verification']
+            lines.append(f"  Verified text: \"{v.get('text', '')}\" "
+                         f"({v.get('fontFamily', '?')} {v.get('fontSize', '?')}pt)")
+        for w in (lgr.get('warnings') or []):
+            lines.append(f"  Warning: {w}")
+
     if r.get('style'):
         s = r['style']
         lines.append(f"\nStyle: {s.get('name', 'Custom')}")
@@ -6906,6 +6942,16 @@ def generate_captions(style: str = "", position: str = "center",
     Returns the number of caption clips generated, import status,
     and self-verification results (text, fontSize, fontFamily).
     """
+    # Client-side validation: invalid enums are silently dropped by the ObjC
+    # merge (unknown keys ignored), so validate here and fail loudly instead
+    # of generating with the wrong style.
+    valid_positions = ("bottom", "center", "top", "custom")
+    if position not in valid_positions:
+        return f"Error: invalid position '{position}' — must be one of {', '.join(valid_positions)}"
+    valid_animations = ("none", "fade", "pop", "slide_up", "typewriter", "bounce")
+    if animation not in valid_animations:
+        return f"Error: invalid animation '{animation}' — must be one of {', '.join(valid_animations)}"
+
     params = {}
     if style:
         params["style"] = style
@@ -6918,7 +6964,67 @@ def generate_captions(style: str = "", position: str = "center",
     params["maxWords"] = max_words
     params["allCaps"] = all_caps
 
-    r = bridge.call("captions.generate", **params)
+    # wait=true makes the bridge block until generation finishes so real
+    # failures (transcription, build, paste, verification) surface here
+    # instead of being hidden behind a fire-and-forget "started" response.
+    r = bridge.call("captions.generate", wait=True, timeout=120.0, **params)
+    if _err(r):
+        return f"Error: {r.get('error', r)}"
+
+    # Timeout fallback: generation is still running (e.g. long transcription)
+    # — poll captions.getState for the final result rather than reporting a
+    # misleading success.
+    if r.get("status") == "generating":
+        import time as _time
+        deadline = _time.time() + 600.0
+        while _time.time() < deadline:
+            _time.sleep(2.0)
+            state = bridge.call("captions.getState")
+            result = state.get("lastGenerateResult") or {}
+            if result.get("status") in ("ok", "error"):
+                if result.get("status") == "error":
+                    return f"Error: {result.get('error', 'caption generation failed')}"
+                return _fmt(result)
+            status = state.get("status")
+            if status not in ("generating", "transcribing"):
+                break
+        return ("Caption generation still running after extended polling — "
+                "check get_caption_state() for progress")
+
+    return _fmt(r)
+
+
+@mcp.tool(annotations=_tool_annotations("adjust_caption_timing"))
+def adjust_caption_timing(scale: float = 1.0, offset_seconds: float = 0.0,
+                          regenerate: bool = True) -> str:
+    """Calibrate caption timing when titles drift relative to the spoken words.
+
+    Applies an affine correction to every transcribed word: t' = t * scale + offset_seconds.
+    Use ONE anchor observation to fix drift:
+      1. Note a word near the END of the timeline whose title appears at time W
+         but is actually spoken at time R.
+      2. If captions were fine at the start (anchor ~0): scale = R / W, offset = 0.
+      3. If they were also off at the start by S seconds: offset = S and
+         scale = (R - S) / W.
+
+    Args:
+        scale: Time multiplier, 0.5–2.0. 1.0 = keep word times unchanged.
+        offset_seconds: Constant shift in seconds (positive = later).
+        regenerate: Also regenerate the caption titles at the corrected times
+                    (recommended). Waits for generation to finish.
+
+    Example: captions run 0.4s late by the end of a 20s timeline, on time at
+    the start → scale = 19.6/20.0 = 0.98, regenerate=True.
+    """
+    if scale == 1.0 and offset_seconds == 0.0:
+        return "Error: nothing to do — provide a scale other than 1.0 or a non-zero offset_seconds"
+    if not (0.5 <= scale <= 2.0):
+        return "Error: scale must be between 0.5 and 2.0"
+    if abs(offset_seconds) > 30:
+        return "Error: offset_seconds must be within ±30"
+
+    r = bridge.call("captions.adjustTiming", scale=scale,
+                    offsetSeconds=offset_seconds, regenerate=regenerate)
     if _err(r):
         return f"Error: {r.get('error', r)}"
     return _fmt(r)

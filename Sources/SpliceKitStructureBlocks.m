@@ -304,6 +304,16 @@ static void SB_deleteSequence(id sequence) {
     }
 }
 
+// --- XML escaping (labels are user-supplied and may contain & < > " ') ---
+static NSString *SB_escapeXML(NSString *str) {
+    NSString *escaped = [str ?: @"" stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"'" withString:@"&apos;"];
+    return escaped;
+}
+
 NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
     NSArray *sections = params[@"sections"];
     if (!sections || ![sections isKindOfClass:[NSArray class]] || sections.count == 0)
@@ -418,7 +428,7 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
             @"name=\"%@\" duration=\"%@\" role=\"%@\">\n"
             @"                                <text>%@</text>\n"
             @"                            </caption>\n",
-            lane, offsetStr, label, durStr, captionRole, label];
+            lane, offsetStr, SB_escapeXML(label), durStr, captionRole, SB_escapeXML(label)];
         captionCount++;
     }
 
@@ -448,6 +458,13 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
         if (tempSeq) break;
     }
     if (!tempSeq) {
+        // Import created the project but polling never saw it — delete it so
+        // it doesn't leak in the library (captions.cleanup covers this prefix,
+        // but clean up eagerly when we know the name).
+        SpliceKit_executeOnMainThread(^{
+            id orphan = SB_findSequenceByPrefix(tempName);
+            if (orphan) SB_deleteSequence(orphan);
+        });
         return @{@"error": @"Temp project not found after import"};
     }
     SpliceKit_log(@"[Structure] Found temp project: %@", tempName);
@@ -482,15 +499,26 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
 
     [NSThread sleepForTimeInterval:0.5];
 
-    // Select all + copy
+    // Select all + copy (verify the responder actually handled it)
+    __block BOOL copyHandled = NO;
     SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
+        copyHandled = [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.3];
     SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
+        if (!copyHandled) return;
+        copyHandled = [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.3];
+
+    if (!copyHandled) {
+        // Clean up temp project before bailing
+        SpliceKit_executeOnMainThread(^{
+            id orphan = SB_findSequenceByPrefix(tempName);
+            if (orphan) SB_deleteSequence(orphan);
+        });
+        return @{@"error": @"Could not select/copy captions in temp project"};
+    }
 
     // Switch back to user's project
     SpliceKit_executeOnMainThread(^{
@@ -547,13 +575,14 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
 
     [NSThread sleepForTimeInterval:0.5];
 
-    // Paste captions
+    // Paste captions (verify the responder actually handled it)
     SpliceKit_executeOnMainThread(^{
         [NSApp sendAction:NSSelectorFromString(@"deselectAll:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.2];
+    __block BOOL pasteHandled = NO;
     SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"paste:") to:nil from:nil];
+        pasteHandled = [NSApp sendAction:NSSelectorFromString(@"paste:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.5];
 
@@ -563,11 +592,41 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
         if (tempToDelete) SB_deleteSequence(tempToDelete);
     });
 
-    SpliceKit_log(@"[Structure] Done: %lu captions placed in caption lane", (unsigned long)captionCount);
+    if (!pasteHandled) {
+        return @{
+            @"status": @"error",
+            @"error": @"Paste was not handled — structure blocks may not be on the timeline",
+            @"captionCount": @(captionCount),
+        };
+    }
+
+    // Verify something actually landed: count FFAnchoredCaption objects on the
+    // user's sequence via FCP's allCaptions when available.
+    __block NSUInteger captionObjectsFound = 0;
+    SpliceKit_executeOnMainThread(^{
+        id tm = SpliceKit_getActiveTimelineModule();
+        if (!tm) return;
+        id seq = ((id (*)(id, SEL))objc_msgSend)(tm, @selector(sequence));
+        if (!seq) return;
+        NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"displayName"));
+        if (![name isEqualToString:userSequenceName]) return; // wrong timeline
+        SEL allCaptionsSel = NSSelectorFromString(@"allCaptions");
+        if (![seq respondsToSelector:allCaptionsSel]) return;
+        @try {
+            NSArray *captions = ((id (*)(id, SEL))objc_msgSend)(seq, allCaptionsSel);
+            if ([captions respondsToSelector:@selector(count)]) {
+                captionObjectsFound = [(NSArray *)captions count];
+            }
+        } @catch (NSException *e) {}
+    });
+
+    SpliceKit_log(@"[Structure] Done: %lu captions placed (%lu caption objects on timeline)",
+                  (unsigned long)captionCount, (unsigned long)captionObjectsFound);
 
     return @{
         @"status": @"ok",
         @"captionCount": @(captionCount),
+        @"captionObjectsOnTimeline": @(captionObjectsFound),
         @"roles": [roleLaneMap allKeys],
     };
 }
