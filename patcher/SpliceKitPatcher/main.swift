@@ -8,6 +8,30 @@
 import SwiftUI
 import AppKit
 import Sparkle
+import Darwin
+
+private func splicekitNormalizedPath(_ path: String) -> String {
+    URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+}
+
+private func splicekitTargetFCPIsRunning(_ appPath: String) -> Bool {
+    let target = splicekitNormalizedPath(appPath)
+    return NSWorkspace.shared.runningApplications.contains { app in
+        guard let bundleURL = app.bundleURL else { return false }
+        return splicekitNormalizedPath(bundleURL.path) == target
+    }
+}
+
+private func splicekitAtomicReplaceFile(from source: String, to target: String) throws {
+    let fm = FileManager.default
+    let temp = target + ".splicekit-\(UUID().uuidString)"
+    defer { try? fm.removeItem(atPath: temp) }
+    try fm.copyItem(atPath: source, toPath: temp)
+    guard rename(temp, target) == 0 else {
+        throw NSError(domain: "SpliceKitPatcher", code: Int(errno),
+                      userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errno))])
+    }
+}
 
 // MARK: - Patcher Logic
 
@@ -285,6 +309,10 @@ class PatcherModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: sourceApp) else {
             throw PatchError.msg("Final Cut Pro not found at \(sourceApp)")
         }
+        if FileManager.default.fileExists(atPath: moddedApp),
+           splicekitTargetFCPIsRunning(moddedApp) {
+            throw PatchError.msg("Quit the modded Final Cut Pro before patching its existing copy.")
+        }
         await logAsync("FCP \(fcpVersion): OK")
 
         await completeStepAsync(.checkPrereqs)
@@ -341,6 +369,9 @@ class PatcherModel: ObservableObject {
         // Step 4: Create macOS framework bundle (Versions/A + symlinks)
         await setStepAsync(.installFramework)
         let fwDir = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
+        guard !splicekitTargetFCPIsRunning(moddedApp) else {
+            throw PatchError.msg("Final Cut Pro started during patching; refusing to modify its framework.")
+        }
         shell("""
             rm -rf '\(fwDir)'
             mkdir -p '\(fwDir)/Versions/A/Resources'
@@ -407,6 +438,10 @@ class PatcherModel: ObservableObject {
                     throw PatchError.msg("Failed to build insert_dylib:\n\(buildResult.output)")
                 }
             }
+            guard !splicekitTargetFCPIsRunning(moddedApp) else {
+                throw PatchError.msg("Final Cut Pro started during patching; refusing to rewrite its executable.")
+            }
+            try splicekitAtomicReplaceFile(from: binary, to: binary)
             let injectResult = shellResult("'\(insertDylib)' --inplace --all-yes '@rpath/SpliceKit.framework/Versions/A/SpliceKit' '\(binary)' 2>&1")
             guard injectResult.status == 0 else {
                 throw PatchError.msg("insert_dylib failed:\n\(injectResult.output)")
@@ -424,6 +459,9 @@ class PatcherModel: ObservableObject {
 
         // Step 6: Re-sign
         await setStepAsync(.signApp)
+        guard !splicekitTargetFCPIsRunning(moddedApp) else {
+            throw PatchError.msg("Final Cut Pro started during patching; refusing to sign a live application.")
+        }
 
         // Sign only the components we modified (SpliceKit framework and the main
         // app binary).  Apple's own frameworks must keep their original signatures
@@ -518,6 +556,9 @@ class PatcherModel: ObservableObject {
         let repoDir = await MainActor.run { self.repoDir }
         let moddedApp = await MainActor.run { self.moddedApp }
         let destDir = await MainActor.run { self.destDir }
+        guard !splicekitTargetFCPIsRunning(moddedApp) else {
+            throw PatchError.msg("Quit the modded Final Cut Pro before updating SpliceKit.")
+        }
 
         // Mark skipped steps as complete
         await completeStepAsync(.checkPrereqs)
@@ -558,7 +599,12 @@ class PatcherModel: ObservableObject {
         // Install framework (overwrite existing binary)
         await setStepAsync(.installFramework)
         let fwDir = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
-        shell("cp '\(buildDir)/SpliceKit' '\(fwDir)/Versions/A/SpliceKit'")
+        guard !splicekitTargetFCPIsRunning(moddedApp) else {
+            throw PatchError.msg("Final Cut Pro started during the update; refusing to replace its framework.")
+        }
+        try splicekitAtomicReplaceFile(
+            from: buildDir + "/SpliceKit",
+            to: fwDir + "/Versions/A/SpliceKit")
 
         let patcherVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         let plist = """
@@ -578,15 +624,15 @@ class PatcherModel: ObservableObject {
         let toolsDir = destDir + "/tools"
         shell("mkdir -p '\(toolsDir)'")
         if FileManager.default.fileExists(atPath: silenceBin) {
-            shell("cp '\(silenceBin)' '\(toolsDir)/silence-detector'")
+            try splicekitAtomicReplaceFile(from: silenceBin, to: toolsDir + "/silence-detector")
         }
         if FileManager.default.fileExists(atPath: parakeetBin) {
-            shell("cp '\(parakeetBin)' '\(toolsDir)/parakeet-transcriber'")
-            shell("cp '\(parakeetBin)' '\(fwDir)/Versions/A/Resources/parakeet-transcriber'")
+            try splicekitAtomicReplaceFile(from: parakeetBin, to: toolsDir + "/parakeet-transcriber")
+            try splicekitAtomicReplaceFile(from: parakeetBin, to: fwDir + "/Versions/A/Resources/parakeet-transcriber")
         }
         if FileManager.default.fileExists(atPath: whisperBin) {
-            shell("cp '\(whisperBin)' '\(toolsDir)/whisper-transcriber'")
-            shell("cp '\(whisperBin)' '\(fwDir)/Versions/A/Resources/whisper-transcriber'")
+            try splicekitAtomicReplaceFile(from: whisperBin, to: toolsDir + "/whisper-transcriber")
+            try splicekitAtomicReplaceFile(from: whisperBin, to: fwDir + "/Versions/A/Resources/whisper-transcriber")
         }
 
         await logAsync("Framework updated")
@@ -597,6 +643,9 @@ class PatcherModel: ObservableObject {
 
         // Re-sign
         await setStepAsync(.signApp)
+        guard !splicekitTargetFCPIsRunning(moddedApp) else {
+            throw PatchError.msg("Final Cut Pro started during the update; refusing to sign a live application.")
+        }
         var signIdentity = preferredSigningIdentity() ?? "-"
         if signIdentity == "-" {
             await logAsync("No local codesigning identity found; using ad-hoc signature (higher risk of macOS launch/security blocks)")

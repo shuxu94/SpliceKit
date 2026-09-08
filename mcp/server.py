@@ -6683,7 +6683,7 @@ def set_transcript_engine(engine: str) -> str:
 def open_captions(file_url: str = "", style: str = "", engine: str = "") -> str:
     """Open the social captions panel and start transcribing the timeline.
 
-    Transcribes timeline audio using the selected engine, then lets
+    Transcribes the rendered timeline audio using the selected engine, then lets
     you choose a visual style and generate social-media-style captions
     (word-by-word highlighted, animated) as FCPXML title clips.
 
@@ -6695,7 +6695,8 @@ def open_captions(file_url: str = "", style: str = "", engine: str = "") -> str:
         engine: Optional transcription engine override: "appleSpeech",
                 "parakeetV3", "whisperLargeV3Turbo", or "whisperLargeV3".
 
-    Transcription is async — use get_caption_state() to check progress.
+    Transcription is async — use get_caption_state() to check progress. If no
+    engine is supplied, Whisper large-v3-turbo is used.
     """
     params = {}
     if file_url:
@@ -7096,9 +7097,13 @@ def set_caption_text(text: str) -> str:
 
     Args:
         text: Corrected transcript as plain text. Words are split on whitespace.
-              If the word count stays the same, each word keeps its exact timing.
-              If words are added or removed, timings are redistributed across
-              the original transcript span.
+              Unchanged words are matched monotonically with an LCS alignment
+              and keep their exact source timing, including repeated words.
+              Inserted or replaced runs receive bounded local interpolation
+              between neighboring anchors and are marked estimated; they do
+              not redistribute timing across the whole transcript. Review or
+              acoustically realign estimated words before treating highlights
+              as exact.
     """
     r = bridge.call("captions.setTranscriptText", text=text)
     if _err(r):
@@ -7117,8 +7122,9 @@ def generate_native_captions(grouping: str = "word", language: str = "en",
     appear in the dedicated caption lane. These are real captions — editable
     in FCP's caption editor and exportable as ITT/SRT/SCC files.
 
-    The key feature: words appear one at a time (one caption per word),
-    using precise word-level timing from Parakeet transcription.
+    The key feature: words appear one at a time (one caption per word), using
+    the selected engine's word timing. Segment fallback or edited estimated
+    timings are surfaced as lower-quality timing and should be reviewed.
 
     Requires words to be loaded first via open_captions() or set_caption_words().
 

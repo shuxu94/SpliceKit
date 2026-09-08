@@ -17,6 +17,16 @@
 @property (nonatomic) double duration;         // seconds
 @property (nonatomic) double endTime;          // startTime + duration
 @property (nonatomic) double confidence;       // 0.0 - 1.0
+@property (nonatomic) BOOL timingEstimated;    // locally interpolated edit range
+@property (nonatomic) BOOL timingOverlaps;     // source/model ranges overlap
+@property (nonatomic) double rawStartTime;     // recognizer supplied endpoint
+@property (nonatomic) double rawEndTime;
+@property (nonatomic, copy) NSString *timingSource;
+@property (nonatomic, copy) NSString *timingQuality;
+@property (nonatomic, copy) NSString *timingModel;
+@property (nonatomic, copy) NSString *confidenceSource;
+@property (nonatomic, copy) NSString *chunkID;
+@property (nonatomic) BOOL displayAsSegment;   // recognizer lacks word boundary
 @property (nonatomic) NSUInteger wordIndex;    // index in words array
 @property (nonatomic) NSRange textRange;       // range in text view string
 @property (nonatomic, copy) NSString *clipHandle; // handle to the FCP clip this word belongs to

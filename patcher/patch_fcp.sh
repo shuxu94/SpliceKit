@@ -35,6 +35,8 @@ DEST_DIR="${DEST_DIR:-$DEFAULT_DEST}"
 APP_NAME="$(basename "$SOURCE_APP")"
 BRIDGE_PORT=9876
 VERSION="2.0.0"
+ATOMIC_DEPLOY_HELPER="$REPO_DIR/tools/atomic_deploy.py"
+STAGED_BINARY=""
 
 # Colors
 RED='\033[0;31m'
@@ -50,6 +52,24 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 err()   { echo -e "${RED}[X]${NC} $*"; }
 info()  { echo -e "${BLUE}[i]${NC} $*"; }
 step()  { echo -e "\n${CYAN}${BOLD}=== $* ===${NC}"; }
+
+cleanup_staged_binary() {
+    if [[ -n "${STAGED_BINARY:-}" ]]; then
+        rm -f "$STAGED_BINARY" 2>/dev/null || true
+    fi
+}
+trap cleanup_staged_binary EXIT
+
+require_modded_app_stopped() {
+    if [[ ! -d "$MODDED_APP" ]]; then
+        return 0
+    fi
+    if ! "$DEPLOY_PYTHON" "$ATOMIC_DEPLOY_HELPER" check-stopped "$MODDED_APP"; then
+        err "Refusing to mutate $MODDED_APP while Final Cut Pro is running"
+        info "Quit Final Cut Pro completely, then run the patcher again"
+        exit 1
+    fi
+}
 
 detect_sign_identity() {
     /usr/bin/security find-identity -v -p codesigning 2>/dev/null | \
@@ -157,6 +177,7 @@ EOF
 NO_COPY=false
 REBUILD_ONLY=false
 UNINSTALL=false
+DEPLOY_PYTHON="${DEPLOY_PYTHON:-python3}"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -178,6 +199,7 @@ MODDED_APP="$DEST_DIR/$APP_NAME"
 if $UNINSTALL; then
     step "Uninstalling SpliceKit"
     if [[ -d "$DEST_DIR" ]]; then
+        require_modded_app_stopped
         info "Removing $DEST_DIR"
         rm -rf "$DEST_DIR"
         log "Modded FCP removed"
@@ -256,6 +278,7 @@ if ! $NO_COPY && ! $REBUILD_ONLY; then
         read -p "Overwrite? [y/N] " -n 1 -r
         echo
         if [[ $REPLY =~ ^[Yy]$ ]]; then
+            require_modded_app_stopped
             rm -rf "$MODDED_APP"
         else
             NO_COPY=true
@@ -289,6 +312,11 @@ else
     log "Using existing copy at $MODDED_APP"
 fi
 
+# The copy step may have selected an existing modded app. Re-check immediately
+# before the first bundle mutation; the app could have launched while the
+# source was being built or while the overwrite prompt was displayed.
+require_modded_app_stopped
+
 # ============================================================
 # Step 2: Build SpliceKit dylib
 # ============================================================
@@ -320,11 +348,14 @@ log "Built: $(file "$BUILD_DIR/SpliceKit" | grep -o 'universal.*')"
 step "Step 3: Installing SpliceKit framework"
 
 FW_DIR="$MODDED_APP/Contents/Frameworks/SpliceKit.framework"
+require_modded_app_stopped
 rm -rf "$FW_DIR"
 mkdir -p "$FW_DIR/Versions/A/Resources"
 
-# Copy dylib
-cp "$BUILD_DIR/SpliceKit" "$FW_DIR/Versions/A/SpliceKit"
+# Install dylib as a complete new inode. The helper verifies the app is still
+# stopped immediately before the replacement and fsyncs the containing folder.
+"$DEPLOY_PYTHON" "$ATOMIC_DEPLOY_HELPER" install \
+    "$BUILD_DIR/SpliceKit" "$FW_DIR/Versions/A/SpliceKit" --app "$MODDED_APP"
 
 # Create symlinks. Use -n so repeated patch runs replace the symlink itself
 # instead of following it into Versions/A and creating recursive loops.
@@ -395,17 +426,27 @@ else
         log "insert_dylib built"
     fi
 
+    # insert_dylib's --inplace mode is safe only on a private staged inode.
+    # Never let it rewrite the executable that FCP (or a stale mapped reader)
+    # could still reference.
+    STAGED_BINARY=$("$DEPLOY_PYTHON" "$ATOMIC_DEPLOY_HELPER" stage \
+        "$BINARY" "$BINARY")
     if ! "$INSERT_DYLIB" --inplace --all-yes \
         "@rpath/SpliceKit.framework/Versions/A/SpliceKit" \
-        "$BINARY" 2>&1; then
+        "$STAGED_BINARY" 2>&1; then
         err "insert_dylib failed"
         exit 1
     fi
 
-    if ! otool -L "$BINARY" 2>/dev/null | grep -q "@rpath/SpliceKit.framework/Versions/A/SpliceKit"; then
+    if ! otool -L "$STAGED_BINARY" 2>/dev/null | grep -q "@rpath/SpliceKit.framework/Versions/A/SpliceKit"; then
         err "insert_dylib completed but the SpliceKit load command is still missing"
         exit 1
     fi
+
+    require_modded_app_stopped
+    "$DEPLOY_PYTHON" "$ATOMIC_DEPLOY_HELPER" replace \
+        "$STAGED_BINARY" "$BINARY" --app "$MODDED_APP"
+    STAGED_BINARY=""
 
     log "LC_LOAD_DYLIB injected"
 fi
@@ -414,6 +455,7 @@ fi
 # Step 5: Create entitlements and re-sign
 # ============================================================
 step "Step 5: Re-signing (this takes a moment)"
+require_modded_app_stopped
 
 # Create entitlements
 ENTITLEMENTS="$BUILD_DIR/entitlements.plist"
@@ -477,6 +519,7 @@ fi
 # Step 6: Set up NSUserDefaults
 # ============================================================
 step "Step 6: Configuring defaults"
+require_modded_app_stopped
 
 defaults write com.apple.FinalCut CloudContentFirstLaunchCompleted -bool true 2>/dev/null || true
 defaults write com.apple.FinalCut FFCloudContentDisabled -bool true 2>/dev/null || true

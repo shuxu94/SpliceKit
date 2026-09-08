@@ -280,7 +280,18 @@ static NSString *SpliceKitTranscript_timecodeFromSeconds(double seconds, double 
 }
 
 - (double)endTime {
+    // Duration remains the single stored range width so existing callers that
+    // move startTime while preserving duration keep their semantics.
     return _startTime + _duration;
+}
+
+- (void)setEndTime:(double)endTime {
+    // The old synthesized setter populated an unused _endTime ivar while the
+    // getter derived start+duration. Treat endTime writes as range repairs by
+    // updating the authoritative duration instead.
+    if (isfinite(endTime) && isfinite(_startTime)) {
+        _duration = endTime - _startTime;
+    }
 }
 
 - (NSString *)description {
@@ -312,6 +323,16 @@ static NSDictionary *SpliceKitTranscript_wordToDictionary(SpliceKitTranscriptWor
         @"duration": @(word.duration),
         @"endTime": @(word.endTime),
         @"confidence": @(word.confidence),
+        @"timingEstimated": @(word.timingEstimated),
+        @"timingOverlaps": @(word.timingOverlaps),
+        @"rawStartTime": @(word.rawStartTime),
+        @"rawEndTime": @(word.rawEndTime),
+        @"timingSource": word.timingSource ?: @"",
+        @"timingQuality": word.timingQuality ?: @"",
+        @"timingModel": word.timingModel ?: @"",
+        @"confidenceSource": word.confidenceSource ?: @"",
+        @"chunkID": word.chunkID ?: @"",
+        @"displayAsSegment": @(word.displayAsSegment),
         @"speaker": word.speaker ?: @"Unknown",
         @"clipHandle": word.clipHandle ?: @"",
         @"clipTimelineStart": @(word.clipTimelineStart),
@@ -330,6 +351,16 @@ static SpliceKitTranscriptWord *SpliceKitTranscript_wordFromDictionary(NSDiction
     word.endTime = [dict[@"endTime"] doubleValue];
     if (word.endTime <= word.startTime) word.endTime = word.startTime + word.duration;
     word.confidence = [dict[@"confidence"] doubleValue];
+    word.timingEstimated = [dict[@"timingEstimated"] boolValue];
+    word.timingOverlaps = [dict[@"timingOverlaps"] boolValue];
+    word.rawStartTime = dict[@"rawStartTime"] ? [dict[@"rawStartTime"] doubleValue] : word.startTime;
+    word.rawEndTime = dict[@"rawEndTime"] ? [dict[@"rawEndTime"] doubleValue] : word.endTime;
+    word.timingSource = dict[@"timingSource"];
+    word.timingQuality = dict[@"timingQuality"];
+    word.timingModel = dict[@"timingModel"];
+    word.confidenceSource = dict[@"confidenceSource"];
+    word.chunkID = dict[@"chunkID"];
+    word.displayAsSegment = [dict[@"displayAsSegment"] boolValue];
     word.wordIndex = [dict[@"index"] unsignedIntegerValue];
     NSString *spk = dict[@"speaker"] ?: @"Unknown";
     if (spk.length <= 3 && [spk hasPrefix:@"S"]) {

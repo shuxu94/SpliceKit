@@ -25,6 +25,8 @@ OBJS = $(patsubst Sources/%.m,$(BUILD_DIR)/obj/%.o,$(OBJC_SOURCES)) \
 
 BUILD_DIR = build
 OUTPUT = $(BUILD_DIR)/SpliceKit
+DEPLOY_PYTHON ?= python3
+ATOMIC_DEPLOY_HELPER = $(CURDIR)/tools/atomic_deploy.py
 
 # Lua 5.4.7 (vendored, compiled as static lib)
 LUA_DIR = vendor/lua-5.4.7/src
@@ -139,20 +141,7 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 # changes pages behind the kernel's code-signing cache and the process is killed
 # with CODESIGNING/Invalid Page the next time one of those pages is faulted in.
 define REQUIRE_MODDED_APP_STOPPED
-framework_binary="$(FW_DIR)/Versions/A/SpliceKit"; \
-app_executable_name=$$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true); \
-app_binary=""; \
-if [ -n "$$app_executable_name" ]; then app_binary="$(MODDED_APP)/Contents/MacOS/$$app_executable_name"; fi; \
-open_pids=$$(/usr/sbin/lsof -t "$$framework_binary" 2>/dev/null || true); \
-if [ -n "$$app_binary" ] && [ -e "$$app_binary" ]; then \
-	app_pids=$$(/usr/sbin/lsof -t "$$app_binary" 2>/dev/null || true); \
-	if [ -n "$$app_pids" ]; then open_pids="$${open_pids}$${open_pids:+ }$$app_pids"; fi; \
-fi; \
-if [ -n "$$open_pids" ]; then \
-	echo "ERROR: Refusing to deploy while $(MODDED_APP) is running (PID(s): $$open_pids)."; \
-	echo "Quit Final Cut Pro completely, then run this target again."; \
-	exit 1; \
-fi
+"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" check-stopped "$(MODDED_APP)"
 endef
 
 all: $(OUTPUT)
@@ -486,7 +475,7 @@ deploy-one: $(OUTPUT) voice-activity-detector
 	@$(REQUIRE_MODDED_APP_STOPPED)
 		@rm -rf "$(FW_DIR)"
 		@mkdir -p "$(FW_DIR)/Versions/A/Resources"
-	cp $(OUTPUT) "$(FW_DIR)/Versions/A/SpliceKit"
+	@"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(OUTPUT)" "$(FW_DIR)/Versions/A/SpliceKit" --app "$(MODDED_APP)"
 	@if [ -f "$(HOME)/Library/Application Support/SpliceKit/SpliceKitSentryConfig.plist" ]; then \
 		cp "$(HOME)/Library/Application Support/SpliceKit/SpliceKitSentryConfig.plist" "$(FW_DIR)/Versions/A/Resources/SpliceKitSentryConfig.plist"; \
 		echo "Copied runtime Sentry config into framework resources"; \
@@ -512,36 +501,42 @@ deploy-one: $(OUTPUT) voice-activity-detector
 	@# Deploy tools
 	@mkdir -p "$(TOOLS_DIR)"
 	@$(MAKE) url-import-tools
-	@cp $(SILENCE_DETECTOR) "$(TOOLS_DIR)/silence-detector" 2>/dev/null || true
-	@cp $(STRUCTURE_ANALYZER) "$(TOOLS_DIR)/structure-analyzer" 2>/dev/null || true
-	@cp $(MIXER_APP) "$(TOOLS_DIR)/SpliceKitMixer" 2>/dev/null || true
+	@if [ -f "$(SILENCE_DETECTOR)" ]; then "$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(SILENCE_DETECTOR)" "$(TOOLS_DIR)/silence-detector" --app "$(MODDED_APP)"; fi
+	@if [ -f "$(STRUCTURE_ANALYZER)" ]; then "$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(STRUCTURE_ANALYZER)" "$(TOOLS_DIR)/structure-analyzer" --app "$(MODDED_APP)"; fi
+	@if [ -f "$(MIXER_APP)" ]; then "$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(MIXER_APP)" "$(TOOLS_DIR)/SpliceKitMixer" --app "$(MODDED_APP)"; fi
 	@# parakeet: deploy from local build if present, else patcher copies, else
 	@# leave the existing deployed binary in place (it is not force-built here).
 	@if [ -f "$(PARAKEET_LOCAL_BIN)" ]; then \
-		cp "$(PARAKEET_LOCAL_BIN)" "$(TOOLS_DIR)/parakeet-transcriber"; \
-		cp "$(PARAKEET_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_LOCAL_BIN)" "$(TOOLS_DIR)/parakeet-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber" --app "$(MODDED_APP)"; \
 		echo "Deployed parakeet-transcriber (local build)"; \
 	elif [ -f "$(PARAKEET_RELEASE_BIN)" ]; then \
-		cp "$(PARAKEET_RELEASE_BIN)" "$(TOOLS_DIR)/parakeet-transcriber"; \
-		cp "$(PARAKEET_RELEASE_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_RELEASE_BIN)" "$(TOOLS_DIR)/parakeet-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_RELEASE_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber" --app "$(MODDED_APP)"; \
 	elif [ -f "$(PARAKEET_DEBUG_BIN)" ]; then \
-		cp "$(PARAKEET_DEBUG_BIN)" "$(TOOLS_DIR)/parakeet-transcriber"; \
-		cp "$(PARAKEET_DEBUG_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_DEBUG_BIN)" "$(TOOLS_DIR)/parakeet-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(PARAKEET_DEBUG_BIN)" "$(FW_DIR)/Versions/A/Resources/parakeet-transcriber" --app "$(MODDED_APP)"; \
 	fi
-	@cp "$(VOICE_ACTIVITY_DETECTOR_LOCAL_BIN)" "$(TOOLS_DIR)/voice-activity-detector"
-	@cp "$(VOICE_ACTIVITY_DETECTOR_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/voice-activity-detector"
+	@"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(VOICE_ACTIVITY_DETECTOR_LOCAL_BIN)" "$(TOOLS_DIR)/voice-activity-detector" --app "$(MODDED_APP)"
+	@"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(VOICE_ACTIVITY_DETECTOR_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/voice-activity-detector" --app "$(MODDED_APP)"
 	@echo "Deployed voice-activity-detector (Silero VAD; no transcription)"
 	@# whisper: prefer the freshly-built local tools binary; fall back to patcher.
 	@if [ -f "$(WHISPER_LOCAL_BIN)" ]; then \
-		cp "$(WHISPER_LOCAL_BIN)" "$(TOOLS_DIR)/whisper-transcriber"; \
-		cp "$(WHISPER_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_LOCAL_BIN)" "$(TOOLS_DIR)/whisper-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_LOCAL_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber" --app "$(MODDED_APP)"; \
 		echo "Deployed whisper-transcriber (local build)"; \
 	elif [ -f "$(WHISPER_RELEASE_BIN)" ]; then \
-		cp "$(WHISPER_RELEASE_BIN)" "$(TOOLS_DIR)/whisper-transcriber"; \
-		cp "$(WHISPER_RELEASE_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_RELEASE_BIN)" "$(TOOLS_DIR)/whisper-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_RELEASE_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber" --app "$(MODDED_APP)"; \
 	elif [ -f "$(WHISPER_DEBUG_BIN)" ]; then \
-		cp "$(WHISPER_DEBUG_BIN)" "$(TOOLS_DIR)/whisper-transcriber"; \
-		cp "$(WHISPER_DEBUG_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber"; \
+		set -e; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_DEBUG_BIN)" "$(TOOLS_DIR)/whisper-transcriber" --app "$(MODDED_APP)"; \
+		"$(DEPLOY_PYTHON)" "$(ATOMIC_DEPLOY_HELPER)" install "$(WHISPER_DEBUG_BIN)" "$(FW_DIR)/Versions/A/Resources/whisper-transcriber" --app "$(MODDED_APP)"; \
 	fi
 	@# Create plugins directory
 	@mkdir -p "$(HOME)/Library/Application Support/SpliceKit/plugins"
@@ -580,6 +575,7 @@ deploy-one: $(OUTPUT) voice-activity-detector
 		cp -R "$(BUILD_DIR)/braw-prototype/Extensions/SpliceKitBRAWRAWProcessor.appex" "$(MODDED_APP)/Contents/Extensions/SpliceKitBRAWRAWProcessor.appex"; \
 		echo "Opt-in BRAW RAW processor copied into FCP.app/Contents/Extensions"; \
 	fi
+	@$(REQUIRE_MODDED_APP_STOPPED)
 	@sign_identity=$$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ { print $$2; exit } /"Developer ID Application:/ && developer == "" { developer = $$2 } /[0-9]+\) [0-9A-F]+ "/ && first == "" { first = $$2 } END { if (developer != "") print developer; else if (first != "") print first }'); \
 	if [ -n "$$sign_identity" ]; then \
 		echo "Using signing identity: $$sign_identity"; \

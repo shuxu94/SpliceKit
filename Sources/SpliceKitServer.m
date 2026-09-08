@@ -6991,9 +6991,16 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
     __block BOOL startedTranscription = NO;
     __block BOOL restoredCaptions = NO;
     __block BOOL alreadyTranscribing = NO;
+    __block BOOL busy = NO;
 
     SpliceKit_executeOnMainThread(^{
         SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+        if ((engineID || fileURL) &&
+            (panel.status == SpliceKitCaptionStatusTranscribing ||
+             panel.status == SpliceKitCaptionStatusGenerating)) {
+            busy = YES;
+            return;
+        }
         if (engineID) [panel setTranscriptionEngine:engineID];
         if (presetID) {
             SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle presetWithID:presetID];
@@ -7013,6 +7020,12 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
         }
     });
 
+    if (busy) {
+        return @{
+            @"status": @"busy",
+            @"error": @"Caption processing is already in progress; wait for captions.getState to become ready before changing the engine or starting another transcription."
+        };
+    }
     if (startedTranscription) {
         return @{
             @"status": @"ok",
@@ -7055,8 +7068,21 @@ static NSDictionary *SpliceKit_handleCaptionsSetEngine(NSDictionary *params) {
         return @{@"error": @"engine is required ('appleSpeech', 'parakeetV3', 'whisperLargeV3Turbo', or 'whisperLargeV3')"};
     }
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
-    if (![panel setTranscriptionEngine:engineID]) {
+    NSSet *validEngines = [NSSet setWithObjects:@"appleSpeech", @"parakeetV3",
+        @"whisperLargeV3Turbo", @"whisperLargeV3", nil];
+    if (![validEngines containsObject:engineID]) {
         return @{@"error": @"Unknown caption engine. Use 'appleSpeech', 'parakeetV3', 'whisperLargeV3Turbo', or 'whisperLargeV3'"};
+    }
+    if (panel.status == SpliceKitCaptionStatusTranscribing ||
+        panel.status == SpliceKitCaptionStatusGenerating) {
+        return @{@"status": @"busy",
+                 @"error": @"Caption engine cannot change while caption processing is in progress"};
+    }
+    if (![panel setTranscriptionEngine:engineID]) {
+        // The panel keeps its detailed error private.  Invalid IDs and busy
+        // transitions have already been handled above, so expose a stable RPC
+        // error here instead of dereferencing a private implementation field.
+        return @{@"error": @"Caption engine could not be changed"};
     }
     return @{@"status": @"ok", @"engine": panel.transcriptionEngine};
 }
@@ -7283,6 +7309,52 @@ static NSDictionary *SpliceKit_handleCaptionsSetXML(NSDictionary *params) {
 // Verify that generated captions rendered correctly by inspecting timeline items.
 // Finds connected title clips and reads their text channels to confirm
 // text content, font size, and font family match the expected style.
+static void SpliceKit_collectCaptionVerificationTitles(id node,
+                                                        NSMutableArray *titles,
+                                                        NSMutableSet *visited,
+                                                        NSUInteger depth) {
+    if (!node || depth > 24 || titles.count >= 5) return;
+
+    // Primary contained items and anchored connected storylines can reference
+    // the same object through different paths. Pointer identity prevents both
+    // duplicate verification and cycles in FCP's object graph.
+    NSValue *identity = [NSValue valueWithNonretainedObject:node];
+    if ([visited containsObject:identity]) return;
+    [visited addObject:identity];
+
+    NSString *className = NSStringFromClass([node class]) ?: @"";
+    BOOL isGapGenerator = [className containsString:@"GapGenerator"];
+    BOOL isTitleGenerator = !isGapGenerator &&
+        ([className isEqualToString:@"FFAnchoredGeneratorComponent"] ||
+         [className containsString:@"Generator"] ||
+         [className containsString:@"Motion"]);
+    if (isTitleGenerator) {
+        [titles addObject:node];
+        return;
+    }
+
+    for (NSString *selectorName in @[@"containedItems", @"anchoredItems"]) {
+        SEL selector = NSSelectorFromString(selectorName);
+        if (![node respondsToSelector:selector]) continue;
+        id raw = nil;
+        @try {
+            raw = ((id (*)(id, SEL))objc_msgSend)(node, selector);
+        } @catch (__unused NSException *e) {
+            continue;
+        }
+        NSArray *children = nil;
+        if ([raw isKindOfClass:[NSArray class]]) {
+            children = raw;
+        } else if ([raw isKindOfClass:[NSSet class]]) {
+            children = [(NSSet *)raw allObjects];
+        }
+        for (id child in children ?: @[]) {
+            SpliceKit_collectCaptionVerificationTitles(child, titles, visited, depth + 1);
+            if (titles.count >= 5) return;
+        }
+    }
+}
+
 static NSDictionary *SpliceKit_handleCaptionsVerify(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -7305,39 +7377,27 @@ static NSDictionary *SpliceKit_handleCaptionsVerify(NSDictionary *params) {
                 ? ((id (*)(id, SEL))objc_msgSend)(primary, itemsSel) : nil;
             if (![items isKindOfClass:[NSArray class]]) { result = @{@"error": @"No timeline items"}; return; }
 
-            // Walk items looking for connected (anchored) title clips
+            // Walk the complete connected-item graph. A generated caption
+            // storyline is nested below a primary clip collection, so looking
+            // only at each primary item's direct anchoredItems misses every
+            // title and incorrectly reports titlesChecked=0.
             NSMutableArray *verified = [NSMutableArray array];
             int titleCount = 0;
             int maxToCheck = 5; // Check first 5 titles for efficiency
-
+            NSMutableArray *connectedTitles = [NSMutableArray array];
+            NSMutableSet *visitedTimelineObjects = [NSMutableSet set];
             for (id item in items) {
+                SpliceKit_collectCaptionVerificationTitles(item, connectedTitles,
+                                                           visitedTimelineObjects, 0);
+                if (connectedTitles.count >= maxToCheck) break;
+            }
+
+            for (id connectedItem in connectedTitles) {
                 if (titleCount >= maxToCheck) break;
-
-                // Get anchored items (connected clips) — returns NSSet, not NSArray
-                SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
-                id anchoredRaw = [item respondsToSelector:anchoredSel]
-                    ? ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel) : nil;
-                // Convert NSSet to NSArray for enumeration, or use directly if already NSArray
-                NSArray *anchored = nil;
-                if ([anchoredRaw isKindOfClass:[NSSet class]])
-                    anchored = [(NSSet *)anchoredRaw allObjects];
-                else if ([anchoredRaw isKindOfClass:[NSArray class]])
-                    anchored = anchoredRaw;
-                if (!anchored || anchored.count == 0) continue;
-
-                for (id connectedItem in anchored) {
-                    if (titleCount >= maxToCheck) break;
-
-                    // Check if this is a title/generator (FFAnchoredGapGeneratorComponent or FFMotionEffect)
-                    NSString *className = NSStringFromClass([connectedItem class]);
-                    BOOL isGenerator = [className containsString:@"Generator"] || [className containsString:@"Motion"];
-
-                    // Also check effect stack for title effects
-                    SEL esSel = NSSelectorFromString(@"effectStack");
-                    id effectStack = [connectedItem respondsToSelector:esSel]
-                        ? ((id (*)(id, SEL))objc_msgSend)(connectedItem, esSel) : nil;
-
-                    if (!effectStack && !isGenerator) continue;
+                NSString *className = NSStringFromClass([connectedItem class]);
+                SEL esSel = NSSelectorFromString(@"effectStack");
+                id effectStack = [connectedItem respondsToSelector:esSel]
+                    ? ((id (*)(id, SEL))objc_msgSend)(connectedItem, esSel) : nil;
 
                     NSMutableDictionary *entry = [NSMutableDictionary dictionary];
                     @try {
@@ -7391,9 +7451,8 @@ static NSDictionary *SpliceKit_handleCaptionsVerify(NSDictionary *params) {
                         entry[@"textChannelCount"] = @(textChannels.count);
                     }
 
-                    [verified addObject:entry];
-                    titleCount++;
-                }
+                [verified addObject:entry];
+                titleCount++;
             }
 
             // Compare against expected style from the caption panel
