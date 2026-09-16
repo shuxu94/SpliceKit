@@ -42,11 +42,14 @@ done
 BRAW_OUT="$BUILD_OUT/BRAWPlugins"
 rm -rf "$BRAW_OUT"
 mkdir -p "$BRAW_OUT/Codecs" "$BRAW_OUT/FormatReaders"
-if [ -d "$REPO_DIR/build/braw-prototype/Codecs/SpliceKitBRAWDecoder.bundle" ]; then
+# Do not package stale SDK-dependent bundles after an SDK-less build skipped
+# braw-prototype. Their presence in build/ does not mean this run built them.
+BRAW_SDK_HEADER="/Applications/Blackmagic RAW/Blackmagic RAW SDK/Mac/Include/BlackmagicRawAPI.h"
+if [ "${ENABLE_BRAW_PROTOTYPE:-1}" = "1" ] && [ -f "$BRAW_SDK_HEADER" ] && [ -d "$REPO_DIR/build/braw-prototype/Codecs/SpliceKitBRAWDecoder.bundle" ]; then
     cp -R "$REPO_DIR/build/braw-prototype/Codecs/SpliceKitBRAWDecoder.bundle" \
           "$BRAW_OUT/Codecs/"
 fi
-if [ -d "$REPO_DIR/build/braw-prototype/FormatReaders/SpliceKitBRAWImport.bundle" ]; then
+if [ "${ENABLE_BRAW_PROTOTYPE:-1}" = "1" ] && [ -f "$BRAW_SDK_HEADER" ] && [ -d "$REPO_DIR/build/braw-prototype/FormatReaders/SpliceKitBRAWImport.bundle" ]; then
     cp -R "$REPO_DIR/build/braw-prototype/FormatReaders/SpliceKitBRAWImport.bundle" \
           "$BRAW_OUT/FormatReaders/"
 fi

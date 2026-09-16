@@ -45,6 +45,8 @@
 @property (nonatomic) BOOL inferred;           // estimated from long/contiguous word timing
 @property (nonatomic) BOOL audioDetected;      // measured from timeline audio with FFmpeg
 @property (nonatomic) double confidence;       // detector stability, 0.0 - 1.0
+@property (nonatomic, copy) NSString *evidence; // human-readable detector evidence
+@property (nonatomic) BOOL confirmed;          // explicit destructive-edit eligibility
 @property (nonatomic) BOOL selectedForRemoval; // only confirmed candidates are selected by default
 @property (nonatomic) NSRange textRange;       // range in text view string
 @end

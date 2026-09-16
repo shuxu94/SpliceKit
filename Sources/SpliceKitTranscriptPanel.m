@@ -46,10 +46,10 @@ static Class SFSpeechURLRecognitionRequestClass = nil;
 static const double kSpliceKitDefaultSilenceThreshold = 0.8;
 // A destructive speech edit must optimize for recall at phoneme boundaries.
 // Silero and energy gates both tend to open late and close early, especially
-// around quiet consonants. Protect at least 100 ms and at least three video
-// frames on each side of every agreed voice region before deriving cuts.
-static const double kSpliceKitMinimumVoiceEdgeProtectionSeconds = 0.100;
-static const double kSpliceKitMinimumVoiceEdgeProtectionFrames = 3.0;
+// around quiet consonants. Protect at least 30 ms and at least one video
+// frame on each side of every agreed voice region before deriving cuts.
+static const double kSpliceKitMinimumVoiceEdgeProtectionSeconds = 0.030;
+static const double kSpliceKitMinimumVoiceEdgeProtectionFrames = 1.0;
 
 static double SpliceKitTranscript_secondsFromFCPXMLTime(NSString *value) {
     if (![value isKindOfClass:[NSString class]] || value.length == 0) return 0.0;
@@ -209,6 +209,188 @@ static NSArray<NSDictionary *> *SpliceKitTranscript_complementTimeRanges(
     return result;
 }
 
+// NSTask pipes are easy to race at EOF: readabilityHandler may still be
+// executing when waitUntilExit returns, and readDataToEndOfFile can then
+// deadlock or lose the final bytes. Capture child output in regular files and
+// read them only after the task has exited. This also bounds the lifetime of
+// every file descriptor and callback on launch failures.
+static NSDictionary *SpliceKitTranscript_runTaskWithFileOutput(
+    NSTask *task, NSString **errorOut) {
+    NSString *token = [NSUUID UUID].UUIDString;
+    NSString *directory = NSTemporaryDirectory();
+    NSString *stdoutPath = [directory stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"splicekit-task-%@.out", token]];
+    NSString *stderrPath = [directory stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"splicekit-task-%@.err", token]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createFileAtPath:stdoutPath contents:nil attributes:nil];
+    [fm createFileAtPath:stderrPath contents:nil attributes:nil];
+    NSFileHandle *stdoutHandle = [NSFileHandle fileHandleForWritingAtPath:stdoutPath];
+    NSFileHandle *stderrHandle = [NSFileHandle fileHandleForWritingAtPath:stderrPath];
+    if (!stdoutHandle || !stderrHandle) {
+        if (stdoutHandle) [stdoutHandle closeFile];
+        if (stderrHandle) [stderrHandle closeFile];
+        [fm removeItemAtPath:stdoutPath error:nil];
+        [fm removeItemAtPath:stderrPath error:nil];
+        if (errorOut) *errorOut = @"Unable to create child-process output files";
+        return nil;
+    }
+    task.standardOutput = stdoutHandle;
+    task.standardError = stderrHandle;
+    BOOL launched = NO;
+    @try {
+        [task launch];
+        launched = YES;
+        [task waitUntilExit];
+    } @catch (NSException *exception) {
+        if (errorOut) *errorOut = exception.reason ?: @"Unable to launch child process";
+    }
+    if (launched && task.isRunning) {
+        @try { [task terminate]; [task waitUntilExit]; } @catch (__unused NSException *e) {}
+    }
+    @try { [stdoutHandle closeFile]; } @catch (__unused NSException *e) {}
+    @try { [stderrHandle closeFile]; } @catch (__unused NSException *e) {}
+    NSData *stdoutData = [NSData dataWithContentsOfFile:stdoutPath] ?: [NSData data];
+    NSData *stderrData = [NSData dataWithContentsOfFile:stderrPath] ?: [NSData data];
+    [fm removeItemAtPath:stdoutPath error:nil];
+    [fm removeItemAtPath:stderrPath error:nil];
+    if (!launched) return nil;
+    int status = -1;
+    @try { status = task.terminationStatus; } @catch (__unused NSException *e) {}
+    return @{ @"status": @(status), @"stdout": stdoutData, @"stderr": stderrData };
+}
+
+// A removable interval must be confirmed by both independent observations:
+// FFmpeg must classify it as quiet and VAD must classify it as non-speech.
+// The complement of an intersection is unsafe because a disagreement would
+// silently become a delete. Empty VAD output is accepted only when FFmpeg
+// independently confirms the source is quiet; absence of speech alone never
+// authorizes a delete.
+static NSDictionary *SpliceKitTranscript_planSilenceEvidence(
+    NSArray<NSDictionary *> *energySilences,
+    NSArray<NSDictionary *> *speechRanges,
+    double duration,
+    double minimumEvidence) {
+    if (duration <= 0.0) {
+        return @{@"confirmed": @[], @"uncertain": @[], @"coverage": @0.0,
+                 @"error": @"Invalid source duration"};
+    }
+    NSArray *quiet = SpliceKitTranscript_mergeTimeRanges(energySilences ?: @[], 0.0);
+    NSArray *speech = SpliceKitTranscript_mergeTimeRanges(speechRanges ?: @[], 0.0);
+    NSArray *nonSpeech = SpliceKitTranscript_complementTimeRanges(speech, 0.0, duration);
+    // A successful VAD run with no speech is valid evidence for an all-silent
+    // source. It is still gated by FFmpeg quiet ranges; absence of speech by
+    // itself never authorizes deletion.
+    NSArray *confirmed = speech.count == 0 ? quiet :
+        SpliceKitTranscript_intersectTimeRanges(quiet, nonSpeech);
+    NSArray *quietSpeech = SpliceKitTranscript_intersectTimeRanges(quiet, speech);
+    NSArray *active = SpliceKitTranscript_complementTimeRanges(quiet, 0.0, duration);
+    NSArray *activeNonSpeech = SpliceKitTranscript_intersectTimeRanges(active, nonSpeech);
+    NSMutableArray *uncertain = [quietSpeech mutableCopy];
+    [uncertain addObjectsFromArray:activeNonSpeech];
+    NSMutableArray *eligible = [NSMutableArray array];
+    for (NSDictionary *range in confirmed) {
+        if ([range[@"end"] doubleValue] - [range[@"start"] doubleValue] >= minimumEvidence) {
+            [eligible addObject:range];
+        }
+    }
+    NSMutableArray *observations = [quiet mutableCopy];
+    [observations addObjectsFromArray:speech];
+    NSArray *observed = SpliceKitTranscript_mergeTimeRanges(observations, 0.0);
+    double observedDuration = 0.0;
+    for (NSDictionary *range in observed) observedDuration += [range[@"end"] doubleValue] - [range[@"start"] doubleValue];
+    return @{@"confirmed": eligible,
+             @"uncertain": SpliceKitTranscript_mergeTimeRanges(uncertain, 0.0),
+             @"coverage": @(MIN(1.0, observedDuration / duration))};
+}
+
+// Silero can merge room tone and two distant pauses into one broad speech
+// segment. A sustained, deeply quiet interval is independent corroboration
+// for that disagreement. Return the whole ordinary quiet interval only when
+// deep quiet covers most of it and includes a substantial contiguous anchor.
+static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(
+    NSArray<NSDictionary *> *energySilences,
+    NSArray<NSDictionary *> *deepSilences,
+    double minimumPauseDuration) {
+    NSArray *energy = SpliceKitTranscript_mergeTimeRanges(energySilences ?: @[], 0.0);
+    NSArray *deep = SpliceKitTranscript_mergeTimeRanges(deepSilences ?: @[], 0.0);
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *range in energy) {
+        double start = [range[@"start"] doubleValue], end = [range[@"end"] doubleValue];
+        double duration = end - start;
+        if (duration < minimumPauseDuration) continue;
+        double deepDuration = 0.0, longestAnchor = 0.0;
+        for (NSDictionary *deepRange in deep) {
+            double overlapStart = MAX(start, [deepRange[@"start"] doubleValue]);
+            double overlapEnd = MIN(end, [deepRange[@"end"] doubleValue]);
+            if (overlapEnd > overlapStart) {
+                deepDuration += overlapEnd - overlapStart;
+                longestAnchor = MAX(longestAnchor, overlapEnd - overlapStart);
+            }
+        }
+        if (deepDuration >= duration * 0.50 && longestAnchor >= MIN(0.15, minimumPauseDuration))
+            [result addObject:range];
+    }
+    return result;
+}
+
+static NSArray<NSDictionary *> *SpliceKitTranscript_combineSilencePlacements(
+    NSDictionary<NSString *, NSSet<NSString *> *> *placementsByItem,
+    NSDictionary<NSString *, NSDictionary *> *coverageByPlacement,
+    NSDictionary<NSString *, NSArray<NSDictionary *> *> *confirmedByPlacement) {
+        NSMutableArray *mappedConfirmedSilence = [NSMutableArray array];
+        for (NSString *itemKey in placementsByItem) {
+            NSArray *placements = [placementsByItem[itemKey] allObjects];
+            if (placements.count == 0) continue;
+            NSMutableSet<NSNumber *> *bounds = [NSMutableSet set];
+            for (NSString *placement in placements) {
+                NSDictionary *coverage = coverageByPlacement[placement];
+                [bounds addObject:coverage[@"start"]]; [bounds addObject:coverage[@"end"]];
+                for (NSDictionary *range in confirmedByPlacement[placement]) {
+                    [bounds addObject:range[@"start"]]; [bounds addObject:range[@"end"]];
+                }
+            }
+            NSArray<NSNumber *> *sortedBounds = [[bounds allObjects] sortedArrayUsingSelector:@selector(compare:)];
+            for (NSUInteger b = 0; b + 1 < sortedBounds.count; b++) {
+                double start = sortedBounds[b].doubleValue, end = sortedBounds[b + 1].doubleValue;
+                if (end <= start) continue;
+                double midpoint = (start + end) * 0.5;
+                BOOL hasActive = NO, allAgree = YES;
+                for (NSString *placement in placements) {
+                    NSDictionary *coverage = coverageByPlacement[placement];
+                    if (midpoint < [coverage[@"start"] doubleValue] || midpoint >= [coverage[@"end"] doubleValue]) continue;
+                    hasActive = YES;
+                    NSArray *mask = confirmedByPlacement[placement] ?: @[];
+                    BOOL covered = NO;
+                    for (NSDictionary *range in mask) {
+                        if ([range[@"start"] doubleValue] <= start + 1e-7 && [range[@"end"] doubleValue] >= end - 1e-7) { covered = YES; break; }
+                    }
+                    if (!covered) { allAgree = NO; break; }
+                }
+                if (hasActive && allAgree) [mappedConfirmedSilence addObject:@{ @"start": @(start), @"end": @(end) }];
+            }
+        }
+    return SpliceKitTranscript_mergeTimeRanges(mappedConfirmedSilence, 0.0);
+}
+
+static NSDictionary *SpliceKitTranscript_mapSilenceCut(
+    NSDictionary *quiet, double fileStart, double fileEnd, double timelineStart,
+    double minimumPauseDuration, double voicePadding, double retainedPauseDuration) {
+    double quietStart = [quiet[@"start"] doubleValue];
+    double quietEnd = [quiet[@"end"] doubleValue];
+    if (quietEnd - quietStart + 1e-9 < minimumPauseDuration) return nil;
+    double start = MAX(fileStart, quietStart), end = MIN(fileEnd, quietEnd);
+    BOOL protectLeft = quietStart > fileStart + 1e-6;
+    BOOL protectRight = quietEnd < fileEnd - 1e-6;
+    NSUInteger protectedEdges = protectLeft + protectRight;
+    double perEdge = protectedEdges ? MAX(voicePadding, retainedPauseDuration / protectedEdges) : 0.0;
+    if (protectLeft) start = MAX(fileStart, quietStart + perEdge);
+    if (protectRight) end = MIN(fileEnd, quietEnd - perEdge);
+    if (end <= start) return nil;
+    return @{@"start": @(timelineStart + start - fileStart),
+             @"end": @(timelineStart + end - fileStart)};
+}
+
 static NSString *SpliceKitTranscript_audioPlanFingerprint(NSArray<NSDictionary *> *clipInfos) {
     NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:clipInfos.count];
     for (NSDictionary *clipInfo in clipInfos) {
@@ -309,10 +491,15 @@ static NSString *SpliceKitTranscript_timecodeFromSeconds(double seconds, double 
     return [NSString stringWithFormat:@"Silence: %.2f-%.2f (%.2fs) after word %lu%@%@",
             _startTime, _endTime, _duration, (unsigned long)_afterWordIndex,
             _inferred ? @" [inferred]" : @"",
-            _audioDetected ? [NSString stringWithFormat:@" [audio %.0f%%]", _confidence * 100.0] : @""];
+            _audioDetected ? (_confirmed ? @" [audio confirmed]" : @" [audio review]") : @""];
 }
 
 @end
+
+static BOOL SpliceKitTranscriptSilenceIsConfirmed(SpliceKitTranscriptSilence *silence) {
+    return silence && silence.audioDetected && silence.selectedForRemoval &&
+        silence.confirmed && silence.evidence.length > 0;
+}
 
 static NSDictionary *SpliceKitTranscript_wordToDictionary(SpliceKitTranscriptWord *word) {
     if (!word) return @{};
@@ -385,6 +572,8 @@ static NSDictionary *SpliceKitTranscript_silenceToDictionary(SpliceKitTranscript
         @"inferred": @(silence.inferred),
         @"audioDetected": @(silence.audioDetected),
         @"confidence": @(silence.confidence),
+        @"evidence": silence.evidence ?: @"",
+        @"confirmed": @(silence.confirmed),
         @"selectedForRemoval": @(silence.selectedForRemoval),
     };
 }
@@ -399,6 +588,8 @@ static SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSD
     silence.inferred = [dict[@"inferred"] boolValue];
     silence.audioDetected = [dict[@"audioDetected"] boolValue];
     silence.confidence = [dict[@"confidence"] doubleValue];
+    silence.evidence = dict[@"evidence"];
+    silence.confirmed = [dict[@"confirmed"] boolValue];
     silence.selectedForRemoval = dict[@"selectedForRemoval"]
         ? [dict[@"selectedForRemoval"] boolValue] : !silence.inferred;
     return silence;
@@ -715,7 +906,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 @property (nonatomic) double audioVoiceVADThreshold;
 @property (nonatomic) double audioVoicePadding;
 @property (nonatomic) double audioVoiceMinimumEvidence;
+@property (nonatomic) double audioMinimumPauseDuration;
+@property (nonatomic) double audioRetainedPauseDuration;
+@property (nonatomic, copy) NSString *audioSilenceDetectionSettingsFingerprint;
 @property (nonatomic) BOOL audioSilenceDetectionRunning;
+@property (nonatomic) BOOL audioSilenceMutationRunning;
+@property (nonatomic) NSUInteger audioSilenceUncertaintyCount;
+@property (nonatomic, copy) NSArray<NSDictionary *> *audioSilenceUncertaintyEvidence;
+@property (nonatomic, strong) NSButton *silenceSettingsButton;
 // A detected mask is valid only for the exact sequence and duration that
 // produced it.  Without this guard, switching projects while FFmpeg/VAD is
 // running can leave destructive ranges from the old timeline in the panel.
@@ -724,6 +922,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 - (NSString *)audioSilencePlanValidationError;
 - (double)durationSecondsForSequence:(id)sequence;
 - (void)scheduleAudioSilenceRedetection;
+- (void)showSilenceSettings:(id)sender;
+- (BOOL)audioSilenceCurrentSequenceMatchesDetection;
 @end
 
 @implementation SpliceKitTranscriptPanel
@@ -749,15 +949,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         _searchResultRanges = [NSMutableArray array];
         _currentSearchIndex = -1;
         _currentFilter = @"all";
-        // The default matches the verified "keep clear voice" ground-truth
-        // pass: energy alone is insufficient, and VAD alone produces false
-        // positives on room tone. Their temporal agreement anchors voice, then
-        // protected edge handles preserve low-energy phoneme boundaries.
+        // Balanced is the safe default: detector disagreement is preserved and
+        // only confirmed quiet intervals are offered for deletion.
         _silenceThreshold = 1.0 / 30.0;
-        _audioSilenceNoiseDB = -35.0;
-        _audioVoiceVADThreshold = 0.25;
-        _audioVoicePadding = kSpliceKitMinimumVoiceEdgeProtectionSeconds;
+        _audioSilenceNoiseDB = -40.0;
+        _audioVoiceVADThreshold = 0.20;
+        _audioVoicePadding = 0.120;
         _audioVoiceMinimumEvidence = 0.05;
+        _audioMinimumPauseDuration = 0.20;
+        _audioRetainedPauseDuration = 0.0;
+        _audioSilenceUncertaintyCount = 0;
+        _audioSilenceUncertaintyEvidence = @[];
         _frameRate = 24.0;
         _engine = SpliceKitTranscriptEngineParakeet; // Default to Parakeet (fastest, most accurate)
         _parakeetModelVersion = @"v3"; // v3 = multilingual, v2 = English-optimized
@@ -860,10 +1062,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self.refreshButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
     [row1 addSubview:self.refreshButton];
 
-    // ──── Row 2: Delete buttons + Status/Spinner + Result nav ────
+    // ──── Row 2: Silence controls; Row 3: status and search actions ────
     NSView *row2 = [[NSView alloc] init];
     row2.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:row2];
+
+    NSView *row3 = [[NSView alloc] init];
+    row3.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:row3];
 
     // Delete results button
     self.deleteResultsButton = [NSButton buttonWithTitle:@"Delete"
@@ -875,14 +1081,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.deleteResultsButton.imagePosition = NSImageLeading;
     self.deleteResultsButton.enabled = NO;
     [self.deleteResultsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.deleteResultsButton];
+    [row3 addSubview:self.deleteResultsButton];
 
     // Audio-first silence controls. Detection is independent of transcription:
     // FFmpeg measures the actual source ranges used by the current timeline.
     self.silencePresetPopup = [[NSPopUpButton alloc] init];
     self.silencePresetPopup.translatesAutoresizingMaskIntoConstraints = NO;
     [self.silencePresetPopup addItemsWithTitles:@[@"Conservative", @"Balanced", @"Aggressive"]];
-    [self.silencePresetPopup selectItemWithTitle:@"Aggressive"];
+    [self.silencePresetPopup selectItemWithTitle:@"Balanced"];
     self.silencePresetPopup.target = self;
     self.silencePresetPopup.action = @selector(silencePresetChanged:);
     self.silencePresetPopup.controlSize = NSControlSizeSmall;
@@ -890,7 +1096,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self.silencePresetPopup setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
     [row2 addSubview:self.silencePresetPopup];
 
-    self.detectSilencesButton = [NSButton buttonWithTitle:@"Detect Voice"
+    self.silenceSettingsButton = [NSButton buttonWithTitle:@"Silence Settings…"
+                                                     target:self action:@selector(showSilenceSettings:)];
+    self.silenceSettingsButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.silenceSettingsButton.bezelStyle = NSBezelStyleRounded;
+    self.silenceSettingsButton.controlSize = NSControlSizeSmall;
+    [row2 addSubview:self.silenceSettingsButton];
+
+    self.detectSilencesButton = [NSButton buttonWithTitle:@"Detect Silences"
                                                     target:self
                                                     action:@selector(detectSilencesClicked:)];
     self.detectSilencesButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -899,7 +1112,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self.detectSilencesButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
     [row2 addSubview:self.detectSilencesButton];
 
-    self.deleteSilencesButton = [NSButton buttonWithTitle:@"Remove Non-Voice"
+    self.deleteSilencesButton = [NSButton buttonWithTitle:@"Remove Silences"
                                                    target:self
                                                    action:@selector(deleteSilencesClicked:)];
     self.deleteSilencesButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -908,6 +1121,18 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self.deleteSilencesButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
     [row2 addSubview:self.deleteSilencesButton];
 
+    // Keep every silence action at its readable intrinsic width. Status text
+    // gets its own row and is the only element allowed to truncate.
+    for (NSControl *control in @[self.silencePresetPopup, self.silenceSettingsButton,
+                                self.detectSilencesButton, self.deleteSilencesButton]) {
+        control.controlSize = NSControlSizeSmall;
+        control.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
+        [control setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [control setContentHuggingPriority:NSLayoutPriorityRequired
+                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+    }
+
     // Status label + spinner
     self.statusLabel = [NSTextField labelWithString:@"Ready"];
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -915,14 +1140,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.statusLabel.textColor = [NSColor secondaryLabelColor];
     self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.statusLabel];
+    [row3 addSubview:self.statusLabel];
 
     self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
     self.spinner.style = NSProgressIndicatorStyleSpinning;
     self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
     self.spinner.controlSize = NSControlSizeSmall;
     self.spinner.hidden = YES;
-    [row2 addSubview:self.spinner];
+    [row3 addSubview:self.spinner];
 
     // Result count
     self.resultCountLabel = [NSTextField labelWithString:@""];
@@ -931,7 +1156,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.resultCountLabel.textColor = [NSColor secondaryLabelColor];
     self.resultCountLabel.alignment = NSTextAlignmentRight;
     [self.resultCountLabel setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.resultCountLabel];
+    [row3 addSubview:self.resultCountLabel];
 
     // Prev/Next buttons
     self.prevResultButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:@"Previous"]
@@ -941,7 +1166,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.prevResultButton.bezelStyle = NSBezelStyleRounded;
     self.prevResultButton.bordered = NO;
     self.prevResultButton.enabled = NO;
-    [row2 addSubview:self.prevResultButton];
+    [row3 addSubview:self.prevResultButton];
 
     self.nextResultButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:@"Next"]
                                                target:self
@@ -950,7 +1175,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.nextResultButton.bezelStyle = NSBezelStyleRounded;
     self.nextResultButton.bordered = NO;
     self.nextResultButton.enabled = NO;
-    [row2 addSubview:self.nextResultButton];
+    [row3 addSubview:self.nextResultButton];
 
     // ──── Progress bar (hidden by default, shown during transcription) ────
     self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
@@ -1044,48 +1269,48 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         [self.searchField.trailingAnchor constraintEqualToAnchor:self.filterPopup.leadingAnchor constant:-8],
     ]];
 
-    // Row 2
+    // Silence controls form a complete chain, including the settings button.
     [NSLayoutConstraint activateConstraints:@[
         [row2.topAnchor constraintEqualToAnchor:row1.bottomAnchor constant:6],
         [row2.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
         [row2.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [row2.heightAnchor constraintEqualToConstant:24],
-
-        [self.deleteResultsButton.leadingAnchor constraintEqualToAnchor:row2.leadingAnchor],
-        [self.deleteResultsButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
-        [self.silencePresetPopup.leadingAnchor constraintEqualToAnchor:self.deleteResultsButton.trailingAnchor constant:6],
+        [row2.heightAnchor constraintEqualToConstant:28],
+        [self.silencePresetPopup.leadingAnchor constraintEqualToAnchor:row2.leadingAnchor],
         [self.silencePresetPopup.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
-        [self.detectSilencesButton.leadingAnchor constraintEqualToAnchor:self.silencePresetPopup.trailingAnchor constant:6],
+        [self.silenceSettingsButton.leadingAnchor constraintEqualToAnchor:self.silencePresetPopup.trailingAnchor constant:8],
+        [self.silenceSettingsButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
+        [self.detectSilencesButton.leadingAnchor constraintEqualToAnchor:self.silenceSettingsButton.trailingAnchor constant:8],
         [self.detectSilencesButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
-        [self.deleteSilencesButton.leadingAnchor constraintEqualToAnchor:self.detectSilencesButton.trailingAnchor constant:6],
+        [self.deleteSilencesButton.leadingAnchor constraintEqualToAnchor:self.detectSilencesButton.trailingAnchor constant:8],
         [self.deleteSilencesButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
+        [self.deleteSilencesButton.trailingAnchor constraintLessThanOrEqualToAnchor:row2.trailingAnchor],
 
-        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.deleteSilencesButton.trailingAnchor constant:8],
-        [self.statusLabel.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
+        [row3.topAnchor constraintEqualToAnchor:row2.bottomAnchor constant:4],
+        [row3.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+        [row3.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+        [row3.heightAnchor constraintEqualToConstant:24],
+        [self.deleteResultsButton.leadingAnchor constraintEqualToAnchor:row3.leadingAnchor],
+        [self.deleteResultsButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.deleteResultsButton.trailingAnchor constant:8],
+        [self.statusLabel.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
         [self.spinner.leadingAnchor constraintEqualToAnchor:self.statusLabel.trailingAnchor constant:4],
-        [self.spinner.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
-        [self.nextResultButton.trailingAnchor constraintEqualToAnchor:row2.trailingAnchor],
-        [self.nextResultButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
+        [self.spinner.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
+        [self.spinner.widthAnchor constraintEqualToConstant:16],
+        [self.spinner.heightAnchor constraintEqualToConstant:16],
+        [self.spinner.trailingAnchor constraintLessThanOrEqualToAnchor:self.resultCountLabel.leadingAnchor constant:-8],
+        [self.nextResultButton.trailingAnchor constraintEqualToAnchor:row3.trailingAnchor],
+        [self.nextResultButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
         [self.nextResultButton.widthAnchor constraintEqualToConstant:24],
-
         [self.prevResultButton.trailingAnchor constraintEqualToAnchor:self.nextResultButton.leadingAnchor constant:-2],
-        [self.prevResultButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
+        [self.prevResultButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
         [self.prevResultButton.widthAnchor constraintEqualToConstant:24],
-
         [self.resultCountLabel.trailingAnchor constraintEqualToAnchor:self.prevResultButton.leadingAnchor constant:-6],
-        [self.resultCountLabel.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-
-        [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.resultCountLabel.leadingAnchor constant:-8],
+        [self.resultCountLabel.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
     ]];
 
     // Progress bar (full width, thin, between toolbar and scroll view)
     [NSLayoutConstraint activateConstraints:@[
-        [self.progressBar.topAnchor constraintEqualToAnchor:row2.bottomAnchor constant:6],
+        [self.progressBar.topAnchor constraintEqualToAnchor:row3.bottomAnchor constant:6],
         [self.progressBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
         [self.progressBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
         [self.progressBar.heightAnchor constraintEqualToConstant:4],
@@ -1117,7 +1342,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         NSUInteger confirmed = 0;
         double removable = 0.0;
         for (SpliceKitTranscriptSilence *silence in self.mutableSilences) {
-            if (silence.audioDetected && silence.selectedForRemoval && silence.confidence >= 0.9) {
+            if (SpliceKitTranscriptSilenceIsConfirmed(silence)) {
                 confirmed++;
                 removable += silence.duration;
             }
@@ -1385,7 +1610,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             // timeline state and must be remeasured after every restore.
             silence.audioDetected = NO;
             silence.selectedForRemoval = NO;
-            silence.confidence = 0.0;
+            silence.confidence = -1.0; // unknown until fresh audio analysis
             [self.mutableSilences addObject:silence];
         }
     }
@@ -1590,20 +1815,77 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.audioSilenceNoiseDB = -45.0;
         self.audioVoiceVADThreshold = 0.15;
         self.audioVoicePadding = 0.150;
+        self.audioMinimumPauseDuration = 0.60;
+        self.audioRetainedPauseDuration = 0.15;
     } else if ([preset isEqualToString:@"Aggressive"]) {
         self.audioSilenceNoiseDB = -35.0;
         self.audioVoiceVADThreshold = 0.25;
-        self.audioVoicePadding = kSpliceKitMinimumVoiceEdgeProtectionSeconds;
+        self.audioVoicePadding = 0.030;
+        self.audioMinimumPauseDuration = 0.20;
+        self.audioRetainedPauseDuration = 0.0;
     } else {
         self.audioSilenceNoiseDB = -40.0;
         self.audioVoiceVADThreshold = 0.20;
         self.audioVoicePadding = 0.120;
+        self.audioMinimumPauseDuration = 0.20;
+        self.audioRetainedPauseDuration = 0.05;
     }
-    self.silenceThreshold = 1.0 / MAX(self.frameRate, 1.0);
+    self.silenceThreshold = self.audioMinimumPauseDuration;
+    self.audioSilenceDetectionSettingsFingerprint = nil;
+    self.deleteSilencesButton.enabled = NO;
     [self updateStatusUI:[NSString stringWithFormat:
         @"%@ — %.0f dB + %.2f VAD, %.0f ms voice-edge protection", preset,
         self.audioSilenceNoiseDB, self.audioVoiceVADThreshold,
         self.audioVoicePadding * 1000.0]];
+}
+
+- (void)showSilenceSettings:(id)sender {
+    if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
+        [self updateStatusUI:@"Silence settings are unavailable while analysis or removal is running."];
+        NSBeep();
+        return;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Silence Settings";
+    alert.informativeText = @"These controls apply to the next independent FFmpeg + Silero analysis.";
+    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.spacing = 8.0;
+    NSArray *labels = @[@"Minimum pause (seconds)", @"Retained pause (seconds)", @"Voice edge protection (seconds)"];
+    NSArray *values = @[@(self.audioMinimumPauseDuration), @(self.audioRetainedPauseDuration), @(self.audioVoicePadding)];
+    NSMutableArray<NSTextField *> *fields = [NSMutableArray array];
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        NSTextField *field = [NSTextField textFieldWithString:[NSString stringWithFormat:@"%.3f", [values[i] doubleValue]]];
+        field.placeholderString = labels[i];
+        field.alignment = NSTextAlignmentRight;
+        field.identifier = labels[i];
+        [fields addObject:field];
+        NSStackView *row = [NSStackView stackViewWithViews:@[[NSTextField labelWithString:labels[i]], field]];
+        row.distribution = NSStackViewDistributionFill;
+        [row setCustomSpacing:12.0 afterView:row.arrangedSubviews.firstObject];
+        [stack addArrangedSubview:row];
+    }
+    alert.accessoryView = stack;
+    [alert addButtonWithTitle:@"Apply"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    double minimum = fields[0].doubleValue;
+    double retained = fields[1].doubleValue;
+    double edge = fields[2].doubleValue;
+    if (!isfinite(minimum) || !isfinite(retained) || !isfinite(edge) ||
+        minimum < 0.05 || minimum > 10.0 || retained < 0.0 || retained > 2.0 ||
+        edge < 0.030 || edge > 2.0 || retained >= minimum) {
+        [self updateStatusUI:@"Invalid silence settings: use 0.05–10s pause, retained pause below it, and 0.03–2s edge protection."];
+        NSBeep();
+        return;
+    }
+    self.audioMinimumPauseDuration = minimum;
+    self.audioRetainedPauseDuration = retained;
+    self.audioVoicePadding = edge;
+    self.silenceThreshold = minimum;
+    self.audioSilenceDetectionSettingsFingerprint = nil;
+    self.deleteSilencesButton.enabled = NO;
+    [self updateStatusUI:[NSString stringWithFormat:@"Silence settings applied — %.2fs minimum, %.2fs retained, %.0fms edge", minimum, retained, edge * 1000.0]];
 }
 
 - (void)detectSilencesClicked:(id)sender {
@@ -1612,9 +1894,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)deleteSilencesClicked:(id)sender {
+    if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
+        [self updateStatusUI:@"Silence analysis or removal is already running."];
+        NSBeep();
+        return;
+    }
     NSArray<SpliceKitTranscriptSilence *> *confirmed = [self.mutableSilences filteredArrayUsingPredicate:
         [NSPredicate predicateWithBlock:^BOOL(SpliceKitTranscriptSilence *silence, NSDictionary *bindings) {
-            return silence.audioDetected && silence.selectedForRemoval && silence.confidence >= 0.9;
+            return SpliceKitTranscriptSilenceIsConfirmed(silence);
         }]];
     if (confirmed.count == 0) {
         [self updateStatusUI:@"Detect timeline audio before removing silences."];
@@ -1630,15 +1917,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     alert.messageText = [NSString stringWithFormat:@"Remove %lu confirmed silences?",
                          (unsigned long)confirmed.count];
     alert.informativeText = [NSString stringWithFormat:
-        @"About %.1f seconds will be removed. Every detected voice region keeps at least %.0f ms and three video frames of edge protection; cut boundaries are rounded away from protected speech.",
+        @"About %.1f seconds will be removed. Every detected voice region keeps at least %.0f ms of edge protection; cut boundaries are rounded away from protected speech.",
         removable, self.audioVoicePadding * 1000.0];
-    [alert addButtonWithTitle:@"Remove Non-Voice"];
+    [alert addButtonWithTitle:@"Remove Silences"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] == NSAlertFirstButtonReturn) {
-        NSDictionary *result = [self deleteSilencesLongerThan:self.silenceThreshold];
+        NSDictionary *result = [self deleteSilencesLongerThan:0.0];
         if (result[@"error"]) {
             NSString *message = result[@"error"];
-            SpliceKit_log(@"[Transcript] Remove Non-Voice refused: %@", message);
+            SpliceKit_log(@"[Transcript] Remove Silences refused: %@", message);
             [self updateStatusUI:message];
             NSBeep();
         }
@@ -3255,7 +3542,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSPipe *stderrPipe = [NSPipe pipe];
     task.standardOutput = stdoutPipe;
     task.standardError = stderrPipe;
-
     // Read stdout asynchronously to prevent pipe buffer deadlock
     __block NSMutableData *stdoutAccum = [NSMutableData data];
     stdoutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
@@ -3952,21 +4238,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         @"-af", [NSString stringWithFormat:@"silencedetect=noise=%.1fdB:d=%.3f", thresholdDB, minDuration],
         @"-f", @"null", @"-",
     ];
-    NSPipe *stderrPipe = [NSPipe pipe];
-    task.standardError = stderrPipe;
-    task.standardOutput = [NSPipe pipe];
-    @try {
-        [task launch];
-        [task waitUntilExit];
-    } @catch (NSException *exception) {
-        if (errorOut) *errorOut = exception.reason ?: @"Unable to launch FFmpeg";
-        return nil;
-    }
-    NSData *data = [stderrPipe.fileHandleForReading readDataToEndOfFile];
+    NSDictionary *run = SpliceKitTranscript_runTaskWithFileOutput(task, errorOut);
+    if (!run) return nil;
+    NSData *data = run[@"stderr"];
     NSString *output = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
-    if (task.terminationStatus != 0) {
+    if ([run[@"status"] intValue] != 0) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"FFmpeg exited with status %d: %@",
-            task.terminationStatus, output.length > 500 ? [output substringFromIndex:output.length - 500] : output];
+            [run[@"status"] intValue], output.length > 500 ? [output substringFromIndex:output.length - 500] : output];
         return nil;
     }
 
@@ -3995,9 +4273,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (NSArray<NSDictionary *> *)vadSpeechForPath:(NSString *)path
-                                      detector:(NSString *)detectorPath
+                                     detector:(NSString *)detectorPath
                                      threshold:(double)threshold
-                                         error:(NSString **)errorOut {
+                                     duration:(double)expectedDuration
+                                        error:(NSString **)errorOut {
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = detectorPath;
     task.arguments = @[
@@ -4010,24 +4289,26 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         @"--pad-ms", @"0",
         @"--compute-units", @"all",
     ];
-    NSPipe *stdoutPipe = [NSPipe pipe];
-    NSPipe *stderrPipe = [NSPipe pipe];
-    task.standardOutput = stdoutPipe;
-    task.standardError = stderrPipe;
-    @try {
-        [task launch];
-        [task waitUntilExit];
-    } @catch (NSException *exception) {
-        if (errorOut) *errorOut = exception.reason ?: @"Unable to launch voice activity detector";
-        return nil;
-    }
-    NSString *output = [[NSString alloc] initWithData:
-        [stdoutPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
-    NSString *diagnostic = [[NSString alloc] initWithData:
-        [stderrPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
-    if (task.terminationStatus != 0 || ![output containsString:@"VAD_SUMMARY"]) {
+    NSDictionary *run = SpliceKitTranscript_runTaskWithFileOutput(task, errorOut);
+    if (!run) return nil;
+    NSString *output = [[NSString alloc] initWithData:run[@"stdout"] encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *diagnostic = [[NSString alloc] initWithData:run[@"stderr"] encoding:NSUTF8StringEncoding] ?: @"";
+    if ([run[@"status"] intValue] != 0 || ![output containsString:@"VAD_SUMMARY"]) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"Voice activity detector failed: %@",
             diagnostic.length > 600 ? [diagnostic substringFromIndex:diagnostic.length - 600] : diagnostic];
+        return nil;
+    }
+    NSRegularExpression *summaryRE = [NSRegularExpression regularExpressionWithPattern:
+        @"VAD_SUMMARY.*audio_seconds=([0-9.]+)" options:0 error:nil];
+    NSTextCheckingResult *summary = [summaryRE firstMatchInString:output options:0
+        range:NSMakeRange(0, output.length)];
+    double analyzedSeconds = summary ? [[output substringWithRange:[summary rangeAtIndex:1]] doubleValue] : 0.0;
+    // Permit only a small decoder timestamp tolerance. A percentage would
+    // allow minutes of an hour-long source to go unanalysed and still permit
+    // destructive edits in that tail.
+    if (expectedDuration > 0.0 && analyzedSeconds + 0.01 < expectedDuration) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:
+            @"Voice activity detector covered only %.2fs of %.2fs; preserving source", analyzedSeconds, expectedDuration];
         return nil;
     }
 
@@ -4044,7 +4325,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)detectAudioSilencesWithCompletion:(void (^)(NSDictionary *result))completion {
-    if (self.audioSilenceDetectionRunning) {
+    if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
         if (completion) completion(@{@"error": @"Audio silence detection is already running"});
         return;
     }
@@ -4113,7 +4394,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     double exactFrameDuration = [clipInfos.firstObject[@"sequenceFrameDuration"] doubleValue];
     if (exactFrameDuration > 0.0) {
         self.frameRate = 1.0 / exactFrameDuration;
-        self.silenceThreshold = exactFrameDuration;
+        self.silenceThreshold = MAX(exactFrameDuration, self.audioMinimumPauseDuration);
     } else {
         exactFrameDuration = 1.0 / MAX(self.frameRate, 1.0);
     }
@@ -4128,6 +4409,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             kSpliceKitMinimumVoiceEdgeProtectionFrames * exactFrameDuration));
     self.audioVoicePadding = voicePadding;
     double minimumVoiceEvidence = self.audioVoiceMinimumEvidence;
+    NSString *settingsFingerprint = [NSString stringWithFormat:@"%.4f|%.4f|%.4f|%.4f|%.4f|%.4f",
+        energyThresholdDB, vadThreshold, voicePadding, minimumVoiceEvidence,
+        self.audioMinimumPauseDuration, self.audioRetainedPauseDuration];
+    const double minimumPauseDuration = self.audioMinimumPauseDuration;
+    const double retainedPauseDuration = self.audioRetainedPauseDuration;
 
     self.audioSilenceDetectionRunning = YES;
     self.audioSilenceDetectionSequence = nil;
@@ -4135,13 +4421,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.detectSilencesButton.enabled = NO;
     self.deleteSilencesButton.enabled = NO;
     self.silencePresetPopup.enabled = NO;
+    self.silenceSettingsButton.enabled = NO;
     self.spinner.hidden = NO;
     [self.spinner startAnimation:nil];
-    [self updateStatusUI:@"Finding clear voice with Silero + FFmpeg..."];
+    [self updateStatusUI:@"Confirming silence with Silero + FFmpeg..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *clipsByPath = [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSNumber *> *durationsByPath = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *sourcesByItem = [NSMutableDictionary dictionary];
+        __block NSString *lastError = nil;
         double timelineDuration = 0.0;
         for (NSDictionary *clipInfo in clipInfos) {
             NSURL *url = clipInfo[@"mediaURL"];
@@ -4149,41 +4438,67 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             if (path.length == 0) continue;
             if (!clipsByPath[path]) clipsByPath[path] = [NSMutableArray array];
             [clipsByPath[path] addObject:clipInfo];
-            double sourceDuration = [clipInfo[@"sourceDuration"] doubleValue];
-            if (sourceDuration <= 0.0) {
-                sourceDuration = [clipInfo[@"audioFileStart"] doubleValue] + [clipInfo[@"duration"] doubleValue];
+            NSString *itemKey = [NSString stringWithFormat:@"%.9f|%.9f",
+                [clipInfo[@"timelineItemStart"] doubleValue], [clipInfo[@"timelineItemDuration"] doubleValue]];
+            if (!sourcesByItem[itemKey]) sourcesByItem[itemKey] = [NSMutableSet set];
+            [sourcesByItem[itemKey] addObject:path];
+            double neededExtent = [clipInfo[@"audioFileStart"] doubleValue] + [clipInfo[@"duration"] doubleValue];
+            double declaredDuration = [clipInfo[@"sourceDuration"] doubleValue];
+            if (declaredDuration > 0.0 && neededExtent > declaredDuration + 0.05) {
+                lastError = [NSString stringWithFormat:@"Source audio range exceeds decoded duration for %@", path.lastPathComponent];
+                continue;
             }
-            durationsByPath[path] = @(MAX(sourceDuration, [durationsByPath[path] doubleValue]));
+            // Analyze only the source extent used by timeline placements. A
+            // long video resource must not make a short audio edit fail or
+            // spend minutes decoding unrelated tail media.
+            durationsByPath[path] = @(MAX(neededExtent, [durationsByPath[path] doubleValue]));
             timelineDuration = MAX(timelineDuration, [clipInfo[@"sequenceDuration"] doubleValue]);
             timelineDuration = MAX(timelineDuration,
                 [clipInfo[@"timelineStart"] doubleValue] + [clipInfo[@"duration"] doubleValue]);
         }
 
-        NSMutableArray<NSDictionary *> *mappedClearVoice = [NSMutableArray array];
-        __block NSString *lastError = nil;
+        NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *confirmedByPlacement = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *placementsByItem = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSDictionary *> *coverageByPlacement = [NSMutableDictionary dictionary];
+        __block NSUInteger uncertainCount = 0;
+        __block BOOL deepEvidenceUsed = NO;
+        NSMutableArray<NSDictionary *> *uncertaintyEvidence = [NSMutableArray array];
         for (NSString *path in clipsByPath) {
             double sourceDuration = [durationsByPath[path] doubleValue];
             if (sourceDuration <= 0.0) continue;
-            // FFmpeg defines where meaningful energy exists. Silero defines
-            // where speech-like timing exists. Neither may protect a range by
-            // itself: room tone triggered the VAD false positives that left the
-            // reported leading/trailing silence behind.
+            // Normal agreement or sustained deep quiet can confirm a pause.
+            // Other detector disagreement remains protected.
             NSArray *energySilence = [self ffmpegSilencesForPath:path trimStart:0.0 duration:sourceDuration
-                threshold:energyThresholdDB minDuration:0.15 ffmpeg:ffmpegPath error:&lastError];
+                threshold:energyThresholdDB minDuration:minimumPauseDuration ffmpeg:ffmpegPath error:&lastError];
             if (!energySilence) break;
+            NSString *deepError = nil;
+            NSArray *deepSilence = [self ffmpegSilencesForPath:path trimStart:0.0 duration:sourceDuration
+                threshold:-50.0 minDuration:0.05 ffmpeg:ffmpegPath error:&deepError];
             NSArray *speech = [self vadSpeechForPath:path detector:vadPath
-                threshold:vadThreshold error:&lastError];
+                threshold:vadThreshold duration:sourceDuration error:&lastError];
             if (!speech) break;
-            NSArray *energyActive = SpliceKitTranscript_complementTimeRanges(
-                energySilence, 0.0, sourceDuration);
-            NSArray *agreement = SpliceKitTranscript_intersectTimeRanges(speech, energyActive);
-
-            NSMutableArray *clearVoice = [NSMutableArray array];
-            for (NSDictionary *range in agreement) {
-                if ([range[@"end"] doubleValue] - [range[@"start"] doubleValue]
-                    >= minimumVoiceEvidence) {
-                    [clearVoice addObject:range];
-                }
+            NSDictionary *evidence = SpliceKitTranscript_planSilenceEvidence(
+                energySilence, speech, sourceDuration, minimumVoiceEvidence);
+            NSMutableArray *confirmedSilence = [evidence[@"confirmed"] mutableCopy];
+            NSArray *deepConfirmed = @[];
+            if (deepSilence) {
+                deepConfirmed = SpliceKitTranscript_deepQuietEvidence(
+                    energySilence, deepSilence, minimumPauseDuration);
+                [confirmedSilence addObjectsFromArray:deepConfirmed];
+                confirmedSilence = [SpliceKitTranscript_mergeTimeRanges(confirmedSilence, 0.0) mutableCopy];
+            }
+            NSArray *unresolved = SpliceKitTranscript_intersectTimeRanges(
+                evidence[@"uncertain"], SpliceKitTranscript_complementTimeRanges(
+                    deepConfirmed, 0.0, sourceDuration));
+            uncertainCount += unresolved.count;
+            for (NSDictionary *range in unresolved) {
+                [uncertaintyEvidence addObject:@{@"source": path,
+                    @"start": range[@"start"], @"end": range[@"end"],
+                    @"reason": @"FFmpeg and VAD disagree"}];
+            }
+            if (evidence[@"error"]) {
+                lastError = evidence[@"error"];
+                break;
             }
 
             for (NSDictionary *clipInfo in clipsByPath[path]) {
@@ -4191,30 +4506,49 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 double duration = [clipInfo[@"duration"] doubleValue];
                 double fileEnd = fileStart + duration;
                 double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
-                for (NSDictionary *voice in clearVoice) {
-                    double overlapStart = MAX(fileStart, [voice[@"start"] doubleValue]);
-                    double overlapEnd = MIN(fileEnd, [voice[@"end"] doubleValue]);
-                    if (overlapEnd <= overlapStart) continue;
-                    [mappedClearVoice addObject:@{
-                        @"start": @(timelineStart + overlapStart - fileStart),
-                        @"end": @(timelineStart + overlapEnd - fileStart),
+                NSString *itemKey = [NSString stringWithFormat:@"%.9f|%.9f",
+                    [clipInfo[@"timelineItemStart"] doubleValue], [clipInfo[@"timelineItemDuration"] doubleValue]];
+                NSString *placementKey = [NSString stringWithFormat:@"%@|%.9f|%.9f", path,
+                    [clipInfo[@"timelineStart"] doubleValue], fileStart];
+                if (!placementsByItem[itemKey]) placementsByItem[itemKey] = [NSMutableSet set];
+                [placementsByItem[itemKey] addObject:placementKey];
+                coverageByPlacement[placementKey] = @{
+                    @"start": @(timelineStart), @"end": @(timelineStart + duration)
+                };
+                // Initialize every placement, including an empty detector mask.
+                // An empty source must constrain only its own synchronized item.
+                if (!confirmedByPlacement[placementKey]) confirmedByPlacement[placementKey] = [NSMutableArray array];
+                for (NSDictionary *quiet in confirmedSilence) {
+                    NSDictionary *mapped = SpliceKitTranscript_mapSilenceCut(quiet,
+                        fileStart, fileEnd, timelineStart, minimumPauseDuration,
+                        voicePadding, retainedPauseDuration);
+                    if (!mapped) continue;
+                    double quietStart = [quiet[@"start"] doubleValue];
+                    double quietEnd = [quiet[@"end"] doubleValue];
+                    BOOL deepUsed = NO;
+                    for (NSDictionary *deepRange in deepConfirmed) {
+                        if (MAX(quietStart, [deepRange[@"start"] doubleValue]) <
+                            MIN(quietEnd, [deepRange[@"end"] doubleValue])) {
+                            deepUsed = YES; break;
+                        }
+                    }
+                    if (deepUsed) deepEvidenceUsed = YES;
+                    [confirmedByPlacement[placementKey] addObject:@{
+                        @"source": path,
+                        @"start": mapped[@"start"],
+                        @"end": mapped[@"end"],
+                        @"deepEvidence": @(deepUsed),
                     }];
                 }
             }
         }
 
-        NSMutableArray *protectedVoice = [NSMutableArray array];
-        if (!lastError) {
-            for (NSDictionary *voice in mappedClearVoice) {
-                [protectedVoice addObject:@{
-                    @"start": @(MAX(0.0, [voice[@"start"] doubleValue] - voicePadding)),
-                    @"end": @(MIN(timelineDuration, [voice[@"end"] doubleValue] + voicePadding)),
-                }];
-            }
-        }
-        NSArray *mergedProtectedVoice = SpliceKitTranscript_mergeTimeRanges(protectedVoice, 0.0);
-        NSArray *logicalCandidates = lastError ? @[] : SpliceKitTranscript_complementTimeRanges(
-            mergedProtectedVoice, 0.0, timelineDuration);
+        NSArray *mappedConfirmedSilence = SpliceKitTranscript_combineSilencePlacements(
+            placementsByItem, coverageByPlacement, confirmedByPlacement);
+        // Never derive candidates as the complement of protected speech.
+        // Unanalysed gaps and detector disagreements must remain untouched.
+        NSArray *logicalCandidates = lastError ? @[] :
+            SpliceKitTranscript_mergeTimeRanges(mappedConfirmedSilence, 0.0);
 
         // One delete operation must resolve to one exact primary-storyline
         // object. Split a non-voice range at every original item boundary so a
@@ -4263,7 +4597,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             silence.endTime = end;
             silence.duration = end - start;
             silence.audioDetected = YES;
-            silence.confidence = 1.0;
+            // Agreement is represented explicitly; confidence remains a
+            // compatibility field and is not an invented probability.
+            silence.confidence = -1.0; // agreement is a gate, not a probability
+            silence.evidence = deepEvidenceUsed
+                ? @"FFmpeg quiet + deep quiet corroboration; sustained VAD disagreement resolved conservatively"
+                : @"FFmpeg quiet + VAD non-speech; detector disagreement preserved";
+            silence.confirmed = YES;
             silence.selectedForRemoval = YES;
             silence.afterWordIndex = NSNotFound;
             for (SpliceKitTranscriptWord *word in self.mutableWords) {
@@ -4289,9 +4629,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 self.detectSilencesButton.enabled = YES;
                 self.deleteSilencesButton.enabled = NO;
                 self.silencePresetPopup.enabled = YES;
+                self.silenceSettingsButton.enabled = YES;
                 self.spinner.hidden = YES;
                 [self.spinner stopAnimation:nil];
-                NSString *staleError = @"Timeline changed during audio analysis; run Detect Audio again";
+                NSString *staleError = @"Timeline changed during silence analysis; run Detect Silences again";
                 [self updateStatusUI:staleError];
                 if (completion) completion(@{@"status": @"error", @"error": staleError});
                 return;
@@ -4301,8 +4642,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             self.audioSilenceDetectionRunning = NO;
             self.audioSilenceDetectionSequence = detectionSequence;
             self.audioSilenceDetectionTimelineFingerprint = detectionFingerprint;
+            self.audioSilenceDetectionSettingsFingerprint = settingsFingerprint;
+            self.audioSilenceUncertaintyCount = uncertainCount;
+            self.audioSilenceUncertaintyEvidence = uncertaintyEvidence;
             self.detectSilencesButton.enabled = YES;
             self.silencePresetPopup.enabled = YES;
+            self.silenceSettingsButton.enabled = YES;
             self.deleteSilencesButton.enabled = confirmedCount > 0;
             self.deleteSilencesButton.title = [NSString stringWithFormat:@"Remove %lu (%.0fs)",
                 (unsigned long)confirmedCount, removableDuration];
@@ -4310,7 +4655,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             [self.spinner stopAnimation:nil];
             [self rebuildTextView];
             NSString *status = [NSString stringWithFormat:
-                @"%lu non-voice ranges — %.1fs removable, %.0f ms voice protection",
+                @"%lu silence ranges — %.1fs removable, %.0f ms voice protection",
                 (unsigned long)confirmedCount, removableDuration, voicePadding * 1000.0];
             if (lastError.length > 0) status = lastError;
             [self updateStatusUI:status];
@@ -4319,6 +4664,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 @"detectedCount": @(detected.count),
                 @"confirmedCount": @(confirmedCount),
                 @"reviewCount": @0,
+                @"uncertainCount": @(uncertainCount),
                 @"removableDuration": @(removableDuration),
                 @"energyThresholdDB": @(energyThresholdDB),
                 @"vadThreshold": @(vadThreshold),
@@ -5034,7 +5380,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         textPos += header.length;
         for (SpliceKitTranscriptSilence *silence in audioCandidates) {
             NSUInteger silenceIndex = [self.mutableSilences indexOfObject:silence];
-            BOOL confirmed = silence.selectedForRemoval && silence.confidence >= 0.9;
+            BOOL confirmed = SpliceKitTranscriptSilenceIsConfirmed(silence);
             NSString *line = [NSString stringWithFormat:@"%@  %@ – %@  %.2fs\n",
                 confirmed ? @"● Confirmed" : @"● Review",
                 SpliceKitTranscript_timecodeFromSeconds(silence.startTime, self.frameRate),
@@ -5049,8 +5395,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 FCPAttrItemType: @"silence",
                 FCPAttrSilenceIndex: @(silenceIndex),
                 NSToolTipAttributeName: [NSString stringWithFormat:
-                    @"%.0f%% detector stability. Click to audition at this point.%@",
-                    silence.confidence * 100.0,
+                    @"%@. Click to audition at this point.%@",
+                    silence.confidence >= 0.0 ? [NSString stringWithFormat:@"%.0f%% detector stability", silence.confidence * 100.0] : @"Detector stability unknown",
                     confirmed ? @" Selected for removal." : @" Review only; it will not be removed."],
             }]];
             textPos += line.length;
@@ -5447,9 +5793,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     // If only silences selected (no words), delete those silence segments
     if (wordIndices.count == 0 && selectedSilences.count > 0) {
+        if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
+            [self updateStatusUI:@"Silence analysis or removal is already running."];
+            NSBeep();
+            return;
+        }
         NSIndexSet *unconfirmed = [selectedSilences indexesOfObjectsPassingTest:
             ^BOOL(SpliceKitTranscriptSilence *silence, NSUInteger index, BOOL *stop) {
-                return !silence.audioDetected || !silence.selectedForRemoval || silence.confidence < 0.9;
+                return !SpliceKitTranscriptSilenceIsConfirmed(silence);
             }];
         if (unconfirmed.count > 0) {
             [self updateStatusUI:@"Detect timeline audio before deleting selected pauses."];
@@ -5463,6 +5814,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             return;
         }
         [self updateStatusUI:@"Deleting pauses..."];
+        self.audioSilenceMutationRunning = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             // Delete from end to start to avoid position shifts
             NSArray *sorted = [selectedSilences sortedArrayUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
@@ -5483,6 +5835,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             }
 
             [self scheduleAudioSilenceRedetection];
+            self.audioSilenceMutationRunning = NO;
             if (lastError) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self updateStatusUI:[NSString stringWithFormat:
@@ -5599,9 +5952,18 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     });
     BOOL fingerprintMatches = self.audioSilenceDetectionTimelineFingerprint.length > 0 &&
         [currentFingerprint isEqualToString:self.audioSilenceDetectionTimelineFingerprint];
-    if (!activeSequence || !fingerprintMatches) {
+    double frame = 1.0 / MAX(self.frameRate, 1.0);
+    NSString *currentSettings = [NSString stringWithFormat:@"%.4f|%.4f|%.4f|%.4f|%.4f|%.4f",
+        self.audioSilenceNoiseDB, self.audioVoiceVADThreshold,
+        MAX(self.audioVoicePadding, MAX(kSpliceKitMinimumVoiceEdgeProtectionSeconds,
+            kSpliceKitMinimumVoiceEdgeProtectionFrames * frame)), self.audioVoiceMinimumEvidence,
+        self.audioMinimumPauseDuration, self.audioRetainedPauseDuration];
+    BOOL settingsMatch = self.audioSilenceDetectionSettingsFingerprint.length > 0 &&
+        [currentSettings isEqualToString:self.audioSilenceDetectionSettingsFingerprint];
+    if (!activeSequence || !fingerprintMatches || !settingsMatch) {
         NSString *reason = fingerprintError.length > 0 ? fingerprintError :
-            @"Timeline changed after audio detection; run Detect Audio again";
+            (settingsMatch ? @"Timeline changed after audio detection; run Detect Audio again" :
+             @"Silence settings changed after detection; run Detect Audio again");
         SpliceKit_log(@"[Transcript] Audio plan validation refused: active=%@ fingerprint=%@ currentLength=%lu detectedLength=%lu reason=%@",
             activeSequence ? @"yes" : @"no",
             fingerprintMatches ? @"match" : @"mismatch",
@@ -5611,6 +5973,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return reason;
     }
     return nil;
+}
+
+- (BOOL)audioSilenceCurrentSequenceMatchesDetection {
+    __block id current = nil;
+    SpliceKit_executeOnMainThread(^{
+        id timeline = [self getActiveTimelineModule];
+        current = [timeline respondsToSelector:@selector(sequence)]
+            ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
+    });
+    return current != nil && current == self.audioSilenceDetectionSequence;
 }
 
 - (double)durationSecondsForSequence:(id)sequence {
@@ -5858,6 +6230,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 - (NSDictionary *)deleteSilencesLongerThan:(double)minDuration {
     [self ensurePersistedStateLoaded];
 
+    if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
+        return @{ @"error": @"Silence analysis or removal is already running" };
+    }
+
     // Persisted or asynchronously produced ranges must never be applied to a
     // different sequence or to any timeline structure changed after the mask
     // was measured.
@@ -5871,7 +6247,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSUInteger skippedUnconfirmed = 0;
     for (SpliceKitTranscriptSilence *silence in self.mutableSilences) {
         if (silence.duration < minDuration) continue;
-        if (!silence.audioDetected || !silence.selectedForRemoval || silence.confidence < 0.9) {
+        if (!SpliceKitTranscriptSilenceIsConfirmed(silence)) {
             skippedUnconfirmed++;
             continue;
         }
@@ -5883,9 +6259,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             @"status": @"ok",
             @"deletedCount": @0,
             @"skippedUnconfirmed": @(skippedUnconfirmed),
-            @"message": @"No confirmed audio silences found. Run Detect Audio first.",
+            @"message": @"No confirmed audio silences found. Run Detect Silences first.",
         };
     }
+
+    self.audioSilenceMutationRunning = YES;
+    self.silencePresetPopup.enabled = NO;
+    self.silenceSettingsButton.enabled = NO;
 
     SpliceKit_log(@"[Transcript] Batch deleting %lu confirmed audio silences "
                   @"(min duration: %.2fs)",
@@ -5914,6 +6294,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Sleeps are reduced from 50ms to 20ms since these are direct ObjC calls
     // that execute synchronously — the sleep is just for FCP's internal state to settle.
     for (SpliceKitTranscriptSilence *silence in toDelete) {
+        if (![self audioSilenceCurrentSequenceMatchesDetection]) {
+            lastError = @"Timeline sequence changed during silence removal; stopping safely";
+            break;
+        }
         // Voice-edge protection and frame rounding were already applied when
         // this confirmed range was detected. Apply those coordinates exactly.
         NSDictionary *result = [self deleteTimelineRange:silence.startTime end:silence.endTime];
@@ -5937,7 +6321,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     // Verify the edited timeline from its audio. Do not invoke Parakeet (or
     // any transcription service) for silence removal or post-cut validation.
+    self.audioSilenceMutationRunning = NO;
     [self scheduleAudioSilenceRedetection];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.silencePresetPopup.enabled = YES;
+        self.silenceSettingsButton.enabled = YES;
+    });
 
     NSMutableDictionary *response = [NSMutableDictionary dictionary];
     response[@"status"] = lastError ? @"partial" : @"ok";
@@ -6427,10 +6816,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     state[@"visible"] = @(self.isVisible);
     state[@"wordCount"] = @(self.mutableWords.count);
     state[@"silenceCount"] = @(self.mutableSilences.count);
+    state[@"uncertainSilenceCount"] = @(self.audioSilenceUncertaintyCount);
+    state[@"uncertainSilenceEvidence"] = self.audioSilenceUncertaintyEvidence ?: @[];
     state[@"silenceThreshold"] = @(self.silenceThreshold);
     state[@"audioSilenceDetectionRunning"] = @(self.audioSilenceDetectionRunning);
     state[@"audioSilenceSettings"] = @{
         @"noiseThresholdDB": @(self.audioSilenceNoiseDB),
+        @"vadThreshold": @(self.audioVoiceVADThreshold),
+        @"minimumPauseDuration": @(self.audioMinimumPauseDuration),
+        @"retainedPauseDuration": @(self.audioRetainedPauseDuration),
         @"voiceEdgeProtection": @(self.audioVoicePadding),
         @"voiceEdgeProtectionFrames": @(self.audioVoicePadding * MAX(self.frameRate, 1.0)),
     };
@@ -6487,6 +6881,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 @"inferred": @(silence.inferred),
                 @"audioDetected": @(silence.audioDetected),
                 @"confidence": @(silence.confidence),
+                @"confirmed": @(SpliceKitTranscriptSilenceIsConfirmed(silence)),
+                @"evidence": silence.evidence ?: @"",
                 @"selectedForRemoval": @(silence.selectedForRemoval),
                 @"startTimecode": SpliceKitTranscript_timecodeFromSeconds(silence.startTime, self.frameRate),
                 @"endTimecode": SpliceKitTranscript_timecodeFromSeconds(silence.endTime, self.frameRate),

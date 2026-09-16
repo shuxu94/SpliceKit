@@ -2831,14 +2831,16 @@ def search_transcript(query: str) -> str:
 def delete_transcript_silences(
     min_duration: float = 0.0,
 ) -> str:
-    """Delete high-confidence FFmpeg-confirmed silences from the timeline.
+    """Delete selected audio-confirmed silences from the current detection plan.
 
-    This performs batch ripple-deletes on all silence gaps, removing dead air
-    from the video. Silences are deleted from end to start to maintain accuracy.
+    Run detect_audio_silences first. FFmpeg quiet intervals must be outside
+    Silero speech regions or have sustained, deeply quiet corroboration.
+    Transcript gaps alone cannot authorize deletion.
+    Silences are deleted from end to start to maintain accuracy.
 
     Args:
-        min_duration: Minimum silence duration in seconds to delete. Default 0 = all safe silences.
-                      Use 0.8 to only delete pauses at least eight-tenths of a second long.
+        min_duration: Additional minimum length of the planned cut, after speech
+                      protection and retained pause. Default 0 applies the full plan.
     Use timeline_action("undo") repeatedly to reverse.
     """
     r = bridge.call("transcript.deleteSilences", minDuration=min_duration)
@@ -2855,12 +2857,13 @@ def delete_transcript_silences(
 
 @mcp.tool(annotations=_tool_annotations("detect_audio_silences"))
 def detect_audio_silences() -> str:
-    """Analyze the current FCP timeline audio for silence using FFmpeg.
+    """Analyze the current FCP timeline audio with FFmpeg and Silero VAD.
 
     This does not use Parakeet or any transcription service. Detection uses a
-    conservative threshold followed by a second threshold for boundary
-    stability. High-confidence ranges are selected for removal; uncertain
-    ranges remain review-only. Use get_transcript() to inspect the results.
+    quiet-energy detection together with voice activity detection. Sustained,
+    deeply quiet evidence can resolve broad VAD false positives. Other disagreement
+    is preserved. Configure minimum pause, retained pause, and speech protection
+    in the editor's Silence Settings. Use get_transcript() to inspect results.
     """
     r = bridge.call("transcript.detectAudioSilences")
     if _err(r):

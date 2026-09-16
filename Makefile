@@ -405,8 +405,13 @@ ifeq ("$(wildcard /Applications/Blackmagic RAW/Blackmagic RAW SDK/Mac/Include/Bl
 ENABLE_BRAW_PROTOTYPE := 0
 endif
 
+ifeq ($(ENABLE_BRAW_PROTOTYPE),1)
 braw-prototype: $(BRAW_IMPORT_EXEC) $(BRAW_DECODER_EXEC) $(BRAW_CLI_BIN)
 	@echo "Staged: $(BRAW_BUILD_DIR)"
+else
+braw-prototype:
+	@echo "Skipping optional BRAW prototype (disabled or Blackmagic RAW SDK unavailable)"
+endif
 
 braw-raw-processor: $(BRAW_RAWPROC_EXEC)
 	@echo "Staged: $(BRAW_RAWPROC_BUNDLE)"
@@ -415,11 +420,16 @@ braw-raw-processor: $(BRAW_RAWPROC_EXEC)
 # always redeploys current binaries. swift build is incremental, so these are
 # cheap no-ops when nothing changed. They fail hard rather than deploy a stale
 # binary (a stale transcriber caused subtle "didn't update" bugs before).
+# Swift 6.4 defaults to swiftbuild, whose XCBuild session can fail to initialize
+# with Command Line Tools ("Unknown error parsing property list"). These are
+# standalone SwiftPM executables; use the native backend explicitly. Keep this
+# overridable for toolchains that no longer provide the native backend.
+SWIFT_BUILD_SYSTEM ?= native
 .PHONY: whisper-transcriber parakeet-transcriber voice-activity-detector
 whisper-transcriber:
 	@if [ -d "$(WHISPER_SRC_DIR)" ]; then \
 		echo "=== Building whisper-transcriber ($(WHISPER_SRC_DIR)) ==="; \
-		if ( cd "$(WHISPER_SRC_DIR)" && swift build -c release ); then \
+		if ( cd "$(WHISPER_SRC_DIR)" && swift build --build-system "$(SWIFT_BUILD_SYSTEM)" -c release ); then \
 			echo "  Built: $(WHISPER_LOCAL_BIN)"; \
 		else \
 			echo "  ERROR: whisper-transcriber build FAILED — aborting so a stale binary is not deployed."; \
@@ -430,7 +440,7 @@ whisper-transcriber:
 parakeet-transcriber:
 	@if [ -d "$(PARAKEET_SRC_DIR)" ]; then \
 		echo "=== Building parakeet-transcriber ($(PARAKEET_SRC_DIR)) ==="; \
-		if ( cd "$(PARAKEET_SRC_DIR)" && swift build -c release ); then \
+		if ( cd "$(PARAKEET_SRC_DIR)" && swift build --build-system "$(SWIFT_BUILD_SYSTEM)" -c release ); then \
 			echo "  Built: $(PARAKEET_LOCAL_BIN)"; \
 		else \
 			echo "  ERROR: parakeet-transcriber build FAILED."; \

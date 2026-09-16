@@ -122,6 +122,10 @@ def _harness_source() -> str:
         "static double SpliceKitCaption_fontSizeFromControl",
     )
     font_size_action = _method(CAPTION, "- (void)fontSizeChanged:")
+    save_channel = _function(
+        CAPTION,
+        "static BOOL SpliceKitCaption_saveChannelToEffectValues",
+    )
     canonical_position = _function(
         CAPTION,
         "static NSUInteger SpliceKitCaption_canonicalPositionIndex",
@@ -174,6 +178,7 @@ def _harness_source() -> str:
 
     return f'''#import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <objc/message.h>
 #import <math.h>
 #import <stdlib.h>
 #import "SpliceKitCaptionPanel.h"
@@ -188,6 +193,19 @@ static CGFloat sTestFontSize = 32.0;
 - (void)setFontSize:(CGFloat)value {{ sTestFontSize = value; }}
 @end
 
+@interface SaveChannelProbe : NSObject
+@property (nonatomic) NSUInteger saveCount;
+@property (nonatomic) void *lastChannel;
+@end
+@implementation SaveChannelProbe
+- (id)ozChannel {{ return self; }}
+- (void)saveDataForChannel:(void *)channel writeDescendants:(BOOL)descendants {{
+    (void)descendants;
+    self.saveCount++;
+    self.lastChannel = channel;
+}}
+@end
+
 @implementation SpliceKitTranscriptWord
 {word_end}
 {word_set_end}
@@ -200,6 +218,7 @@ static CGFloat sTestFontSize = 32.0;
 {display_hold}
 {position_clamp}
 {font_size_input}
+{save_channel}
 {canonical_position}
 
 static NSTask *sWhisperServeTask = nil;
@@ -461,6 +480,14 @@ int main(int argc, const char **argv) {{
                 @"actionValue": @(panel.style.fontSize),
                 @"editableActionAllowed": @([panel captionSettingsMutable]),
             }});
+        }} else if ([mode isEqualToString:@"position_save"]) {{
+            SaveChannelProbe *effect = [[SaveChannelProbe alloc] init];
+            SaveChannelProbe *channel = [[SaveChannelProbe alloc] init];
+            BOOL saved = SpliceKitCaption_saveChannelToEffectValues(effect, channel, YES);
+            BOOL failed = SpliceKitCaption_saveChannelToEffectValues([NSObject new], channel, YES);
+            PrintJSON(@{{@"saved": @(saved), @"saveCount": @(effect.saveCount),
+                        @"hasChannel": @(effect.lastChannel == (__bridge void *)channel),
+                        @"failed": @(!failed)}});
         }} else if ([mode isEqualToString:@"safe_exit_not_running"]) {{
             ProbeTask *task = [[ProbeTask alloc] initWithRunning:NO code:7];
             int code = ProductionSafeExitCode(task);
@@ -731,6 +758,10 @@ class CaptionBehaviorTests(unittest.TestCase):
         self.assertEqual(result["fromSlider"], 83.0)
         self.assertEqual(result["actionValue"], 47.0)
         self.assertTrue(result["editableActionAllowed"])
+
+    def test_position_save_helper_serializes_the_canonical_channel(self):
+        result = self.run_harness("position_save")
+        self.assertEqual(result, {"saved": True, "saveCount": 1, "hasChannel": True, "failed": True})
 
 
 if __name__ == "__main__":

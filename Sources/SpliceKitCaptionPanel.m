@@ -7404,28 +7404,27 @@ static BOOL SpliceKitCaption_applyGeneratorPositionYOffset(id titleObject,
             if (i == canonical) notifyChannel = yChannel ?: xChannel;
             (void)position;
         }
-        // Saving a channel can rebuild the effect graph and invalidate sibling
-        // channel wrappers. Finish all scalar writes first, then persist the
-        // canonical tree once with descendants included.
-        if (changed) {
-            // Position nodes can live in separate parameter branches; saving
-            // only the canonical node does not necessarily persist a cleared
-            // nested transform. Prefer the channel-folder root so all
-            // descendants are serialized together.
-            BOOL saved = SpliceKitCaption_saveChannelToEffectValues(effect, channelFolder, YES);
-            if (!saved) {
-                saved = SpliceKitCaption_saveChannelToEffectValues(effect, positions[canonical], YES);
-            }
-            (void)saved;
+        // Persist even when scalar values already match. Freshly pasted
+        // generators can have correct in-memory values but no export-side
+        // Position parameter until this save path runs. Save every Position
+        // branch explicitly because some transforms are not published by the
+        // channel-folder serialization.
+        BOOL savedCanonical = SpliceKitCaption_saveChannelToEffectValues(
+            effect, positions[canonical], YES);
+        if (!savedCanonical) return NO;
+        for (NSUInteger i = 0; i < positions.count; i++) {
+            if (i == canonical) continue;
+            if (!SpliceKitCaption_saveChannelToEffectValues(effect, positions[i], YES)) return NO;
         }
-        if (changed) {
+        if (!SpliceKitCaption_saveChannelToEffectValues(effect, channelFolder, YES)) return NO;
+        if (canonical != NSNotFound) {
             SEL syncXMLSel = NSSelectorFromString(@"syncChannelStateForXMLExport");
             SEL saveSel = NSSelectorFromString(@"saveDirtyTextToEffectValues");
             SEL finishedSel = NSSelectorFromString(@"finishedSettingEffectParameters");
             if ([effect respondsToSelector:syncXMLSel]) ((void (*)(id, SEL))objc_msgSend)(effect, syncXMLSel);
             if ([effect respondsToSelector:saveSel]) ((void (*)(id, SEL))objc_msgSend)(effect, saveSel);
             if ([effect respondsToSelector:finishedSel]) ((void (*)(id, SEL))objc_msgSend)(effect, finishedSel);
-            if (notifyChange) {
+            if (changed && notifyChange) {
                 SpliceKitCaption_notifyEffectChannelChanged(effect, notifyChannel, NO);
                 SpliceKitCaption_scheduleEffectTextRefreshPulses(effect, NO);
             }

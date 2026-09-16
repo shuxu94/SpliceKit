@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import unittest
+import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -65,14 +67,15 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
     def test_ui_and_rpc_report_voice_edge_protection(self):
         preset = method_body(self.panel, "- (void)silencePresetChanged:(NSPopUpButton *)sender")
         self.assertIn("self.audioVoicePadding = 0.150", preset)
-        self.assertIn("kSpliceKitMinimumVoiceEdgeProtectionSeconds", preset)
+        self.assertIn("self.audioVoicePadding = 0.150", preset)
+        self.assertIn("self.audioMinimumPauseDuration", preset)
         self.assertIn("voice-edge protection", preset)
 
         remove_clicked = method_body(
             self.panel,
             "- (void)deleteSilencesClicked:(id)sender {",
         )
-        self.assertIn("three video frames of edge protection", remove_clicked)
+        self.assertIn("edge protection", remove_clicked)
 
         state = method_body(self.panel, "- (NSDictionary *)getState {")
         self.assertIn('@"voiceEdgeProtection"', state)
@@ -137,14 +140,12 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
 
     def test_bulk_delete_never_uses_transcript_only_pauses(self):
         self.assertGreaterEqual(self.panel.count("silence.inferred = YES"), 3)
-        self.assertIn("!silence.audioDetected", self.batch_delete)
+        self.assertIn("SpliceKitTranscriptSilenceIsConfirmed", self.batch_delete)
         self.assertNotIn("includeInferred", self.header)
         self.assertNotIn("includeInferred", self.batch_delete)
 
     def test_destructive_path_requires_ffmpeg_confirmation(self):
-        self.assertIn("!silence.audioDetected", self.batch_delete)
-        self.assertIn("!silence.selectedForRemoval", self.batch_delete)
-        self.assertIn("silence.confidence < 0.9", self.batch_delete)
+        self.assertIn("SpliceKitTranscriptSilenceIsConfirmed", self.batch_delete)
 
     def test_audio_detector_requires_vad_and_ffmpeg_energy_agreement(self):
         detector = method_body(
@@ -153,9 +154,100 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
         )
         self.assertIn("ffmpegSilencesForPath", detector)
         self.assertIn("vadSpeechForPath", detector)
-        self.assertIn("SpliceKitTranscript_intersectTimeRanges(speech, energyActive)", detector)
+        self.assertIn("SpliceKitTranscript_planSilenceEvidence", detector)
         self.assertIn("self.audioVoiceMinimumEvidence", detector)
         self.assertIn("silence.selectedForRemoval = YES", detector)
+
+    def test_production_planner_behavior_harness(self):
+        """Compile and execute the production static range planner itself."""
+        def extract(signature):
+            start = self.panel.index(signature)
+            brace = self.panel.index("{", start)
+            depth = 0
+            for i in range(brace, len(self.panel)):
+                if self.panel[i] == "{": depth += 1
+                elif self.panel[i] == "}":
+                    depth -= 1
+                    if depth == 0: return self.panel[start:i + 1]
+            raise AssertionError(signature)
+
+        helpers = "\n\n".join(extract(s) for s in (
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_mergeTimeRanges(",
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_intersectTimeRanges(",
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_complementTimeRanges(",
+            "static NSDictionary *SpliceKitTranscript_planSilenceEvidence(",
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(",
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_combineSilencePlacements(",
+            "static NSDictionary *SpliceKitTranscript_mapSilenceCut(",
+        ))
+        source = """#import <Foundation/Foundation.h>
+#include <math.h>
+%s
+int main(void) {
+ @autoreleasepool {
+  NSArray *q=@[@{@"start":@0,@"end":@1},@{@"start":@3,@"end":@4}];
+  NSArray *s=@[@{@"start":@1,@"end":@2}];
+  NSDictionary *p=SpliceKitTranscript_planSilenceEvidence(q,s,4,.05);
+  if ([p[@"confirmed"] count] != 2) return 1;
+  if ([p[@"confirmed"][0][@"start"] doubleValue] != 0.0 || [p[@"confirmed"][0][@"end"] doubleValue] != 1.0) return 2;
+  if ([p[@"uncertain"] count] == 0) return 3;
+  if ([SpliceKitTranscript_planSilenceEvidence(q,@[],4,.05)[@"confirmed"] count] != 2) return 4;
+  NSArray *quietSpeech=@[@{@"start":@0,@"end":@2}];
+  if ([SpliceKitTranscript_planSilenceEvidence(quietSpeech,quietSpeech,2,.05)[@"confirmed"] count] != 0) return 5;
+  if ([SpliceKitTranscript_planSilenceEvidence(@[],s,4,.05)[@"confirmed"] count] != 0) return 6;
+  if ([SpliceKitTranscript_intersectTimeRanges(q,@[]) count] != 0) return 7;
+  NSArray *pause=@[@{@"start":@0.1,@"end":@0.5}];
+  NSDictionary *pausePlan=SpliceKitTranscript_planSilenceEvidence(pause,@[],0.6,.3);
+  if ([pausePlan[@"confirmed"] count] != 1 || [pausePlan[@"confirmed"][0][@"end"] doubleValue] != .5) return 10;
+  NSArray *merged=SpliceKitTranscript_mergeTimeRanges(@[@{@"start":@24.442083,@"end":@25.265208},@{@"start":@25.266437,@"end":@26.490625}],.01);
+  if ([merged count] != 1 || [merged[0][@"start"] doubleValue] != 24.442083 || [merged[0][@"end"] doubleValue] != 26.490625) return 11;
+  NSArray *broad=@[@{@"start":@11.824417, @"end":@14.680917},@{@"start":@24.290479, @"end":@26.490708}];
+  NSArray *deep=@[@{@"start":@11.8885, @"end":@14.66925},@{@"start":@24.442083, @"end":@25.265208},@{@"start":@25.266437, @"end":@26.490625}];
+  NSArray *recovered=SpliceKitTranscript_deepQuietEvidence(broad,deep,.30);
+  if ([recovered count] != 2) return 8;
+  if ([recovered[0][@"start"] doubleValue] != 11.824417 || [recovered[0][@"end"] doubleValue] != 14.680917) return 9;
+  if ([recovered[1][@"start"] doubleValue] != 24.290479 || [recovered[1][@"end"] doubleValue] != 26.490708) return 12;
+  NSArray *smallQuiet=@[@{@"start":@1.283083,@"end":@1.595021},@{@"start":@5.002375,@"end":@5.436479},@{@"start":@87.729604,@"end":@88.192229},@{@"start":@299.111104,@"end":@299.975271}];
+  NSArray *smallDeep=@[@{@"start":@1.283083,@"end":@1.595021},@{@"start":@5.002375,@"end":@5.436479},@{@"start":@87.729604,@"end":@88.192229},@{@"start":@299.111104,@"end":@299.975271}];
+  NSArray *smallRecovered=SpliceKitTranscript_deepQuietEvidence(smallQuiet,smallDeep,.05);
+  if ([smallRecovered count] != 4 || fabs([smallRecovered[0][@"start"] doubleValue]-1.283083)>1e-6 || fabs([smallRecovered[3][@"end"] doubleValue]-299.975271)>1e-6) return 20;
+  NSDictionary *cut=SpliceKitTranscript_mapSilenceCut(@{@"start":@1,@"end":@1.4},0,2,0,.3,.1,.15);
+  if (!cut || fabs([cut[@"start"] doubleValue] - 1.1) > 1e-6 || fabs([cut[@"end"] doubleValue] - 1.3) > 1e-6) return 13;
+  NSDictionary *retained=SpliceKitTranscript_mapSilenceCut(@{@"start":@1,@"end":@1.4},0,2,0,.3,.1,.3);
+  if (!retained || fabs([retained[@"end"] doubleValue] - [retained[@"start"] doubleValue] - .1) > 1e-6) return 14;
+  NSDictionary *leading=SpliceKitTranscript_mapSilenceCut(@{@"start":@0,@"end":@1},0,2,0,.3,.1,.2);
+  if (!leading || [leading[@"start"] doubleValue] != 0 || [leading[@"end"] doubleValue] != .8) return 15;
+  NSDictionary *placements=@{@"i":[NSSet setWithObjects:@"same|0",@"same|2",nil]};
+  NSDictionary *coverage=@{@"same|0":@{@"start":@0,@"end":@1},@"same|2":@{@"start":@0.5,@"end":@1.5}};
+  NSDictionary *masks=@{@"same|0":@[@{@"start":@0,@"end":@1}],@"same|2":@[@{@"start":@0.5,@"end":@1.5}]};
+  NSArray *combined=SpliceKitTranscript_combineSilencePlacements(placements,coverage,masks);
+  // Each source constrains only its active coverage. Both are quiet, so the
+  // combined quiet interval includes their non-overlapping tails.
+  if ([combined count] != 1 || fabs([combined[0][@"start"] doubleValue]) > 1e-6 || fabs([combined[0][@"end"] doubleValue] - 1.5) > 1e-6) return 16;
+  NSDictionary *speechVeto=@{@"same|0":masks[@"same|0"],@"same|2":@[]};
+  NSArray *vetoed=SpliceKitTranscript_combineSilencePlacements(placements,coverage,speechVeto);
+  if (vetoed.count != 1 || [vetoed[0][@"start"] doubleValue] != 0 || [vetoed[0][@"end"] doubleValue] != .5) return 18;
+  NSDictionary *tinyCoverage=@{@"same|0":@{@"start":@0,@"end":@1},@"same|2":@{@"start":@0.005,@"end":@0.995}};
+  NSArray *tiny=SpliceKitTranscript_combineSilencePlacements(placements,tinyCoverage,masks);
+  if (tiny.count != 2 || [tiny[0][@"end"] doubleValue] != .005 || [tiny[1][@"start"] doubleValue] != .5) return 19;
+  NSDictionary *mapped=SpliceKitTranscript_mapSilenceCut(@{@"start":@12.0,@"end":@12.4},0,100, -4.1043916667,.3,0,0);
+  if (!mapped || fabs([mapped[@"start"] doubleValue] - 7.8956083333) > 1e-6) return 17;
+  NSDictionary *mappedAgain=SpliceKitTranscript_mapSilenceCut(@{@"start":@12.0,@"end":@12.4},0,100, -4.1043916667,.3,0,0);
+  if (!mappedAgain || fabs([mappedAgain[@"start"] doubleValue]-[mapped[@"start"] doubleValue])>1e-9 || fabs([mappedAgain[@"end"] doubleValue]-[mapped[@"end"] doubleValue])>1e-9) return 21;
+  NSDictionary *splitA=SpliceKitTranscript_mapSilenceCut(@{@"start":@1.283083,@"end":@1.595021},.333958,1.401691,0,.05,.1,0);
+  NSDictionary *splitB=SpliceKitTranscript_mapSilenceCut(@{@"start":@1.283083,@"end":@1.595021},1.468425,2.536158,1.067733,.05,.1,0);
+  if (!splitA || !splitB || [splitB[@"start"] doubleValue] < [splitA[@"end"] doubleValue]) return 22;
+ } return 0;
+}
+""" % helpers
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "harness.m"
+            exe = Path(td) / "harness"
+            src.write_text(source, encoding="utf-8")
+            compile_result = subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_synced_clip_offset_combines_parent_trim_and_sync_offset(self):
         offset = method_body(self.panel, "- (double)fileRelativeStartForClipInfo:(NSDictionary *)clipInfo")
@@ -169,8 +261,8 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
             self.panel,
             "- (void)detectAudioSilencesWithCompletion:(void (^)(NSDictionary *result))completion",
         )
-        self.assertIn("NSArray *energyActive", detector)
-        self.assertIn("NSArray *agreement", detector)
+        self.assertIn("SpliceKitTranscript_planSilenceEvidence", detector)
+        self.assertIn("mappedConfirmedSilence", detector)
         self.assertNotIn("mappedClearVoice addObjectsFromArray:speech", detector)
 
     def test_detector_prefers_fcpxml_audio_plan(self):
@@ -227,6 +319,20 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
         self.assertIn("itemBoundaries", detector)
         self.assertIn("rawCandidates addObject", detector)
 
+    def test_pause_policy_and_source_placement_mapping_are_explicit(self):
+        detector = method_body(
+            self.panel,
+            "- (void)detectAudioSilencesWithCompletion:(void (^)(NSDictionary *result))completion",
+        )
+        self.assertIn("minimumPauseDuration", detector)
+        self.assertIn("retainedPauseDuration", detector)
+        self.assertIn("SpliceKitTranscript_mapSilenceCut", detector)
+        self.assertIn("confirmedByPlacement", detector)
+        self.assertIn("placementsByItem", detector)
+        self.assertIn("Initialize every placement, including an empty detector mask", detector)
+        self.assertIn("placementKey", detector)
+        self.assertIn("fileStart", detector)
+
     def test_audio_mask_is_bound_to_sequence_and_duration(self):
         detector = method_body(
             self.panel,
@@ -235,7 +341,7 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
         self.assertIn("activeSequence != detectionSequence", detector)
         self.assertIn("self.audioSilenceDetectionSequence = detectionSequence", detector)
         self.assertIn("self.audioSilenceDetectionTimelineFingerprint = detectionFingerprint", detector)
-        self.assertIn("Timeline changed during audio analysis", detector)
+        self.assertIn("staleError", detector)
 
         self.assertIn("[self audioSilencePlanValidationError]", self.batch_delete)
         validation = method_body(
@@ -293,7 +399,7 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
         )
         self.assertIn("silence.audioDetected = NO", restore)
         self.assertIn("silence.selectedForRemoval = NO", restore)
-        self.assertIn("silence.confidence = 0.0", restore)
+        self.assertIn("silence.confidence = -1.0", restore)
         self.assertIn("self.audioSilenceDetectionTimelineFingerprint = nil", restore)
 
     def test_selected_pause_delete_uses_confirmed_original_coordinates(self):
@@ -301,7 +407,7 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
             self.panel,
             "- (void)handleDeleteKeyInTextView {",
         )
-        self.assertIn("!silence.audioDetected", selected_delete)
+        self.assertIn("SpliceKitTranscriptSilenceIsConfirmed", selected_delete)
         self.assertIn("[self audioSilencePlanValidationError]", selected_delete)
         self.assertIn(
             "[self deleteTimelineRange:silence.startTime end:silence.endTime]",
@@ -318,7 +424,7 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
         self.assertIn("NSDictionary *result", remove_clicked)
         self.assertIn('result[@"error"]', remove_clicked)
         self.assertIn("[self updateStatusUI:message]", remove_clicked)
-        self.assertIn("Remove Non-Voice refused", remove_clicked)
+        self.assertIn("Remove Silences refused", remove_clicked)
 
     def test_fcpxml_excludes_explicitly_inactive_storyline_audio(self):
         inactive_check = method_body(

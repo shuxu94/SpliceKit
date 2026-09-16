@@ -242,30 +242,55 @@ and drag, Shift+click, Cmd+A), then:
 
 ## Silence Detection & Removal
 
-The transcript panel detects gaps between words and marks them as silences.
-Silences appear as `[...]` markers inline with the transcript text.
+The transcript panel shows gaps between words as pause hints. Automatic removal
+requires a separate **Detect Silences** pass over the audio using FFmpeg quiet
+detection and Silero voice activity detection; transcription is not required.
+Detector disagreement is preserved unless a sustained quiet pause has strong
+corroboration from a second, deeper energy threshold. This recovers room tone
+that Silero may include in a long speech segment. Successful analysis of an entirely silent
+file can produce removable ranges; an empty speech result alone is not evidence
+of silence.
 
 ### Configuring the Threshold
 
-The silence threshold controls the minimum gap duration to flag as a silence:
+**Silence Settings** controls audio removal independently of transcript hints:
+
+- **Minimum pause** applies before speech handles and retained time are removed.
+- **Retained pause** sets total time to keep, subject to minimum speech protection.
+- **Voice edge protection** preserves speech boundaries; frame rounding moves
+  cuts inward. Project edges without adjacent speech need no speech handle.
+
+The minimum protection is 30 ms or one project frame, whichever is longer.
+Balanced retains 120 ms around speech; Aggressive uses the minimum. Deep quiet
+corroboration accepts short pauses when at least half the quiet interval has
+deeper energy evidence. Source-time handles stay fixed across edits, so running
+removal again does not progressively trim the same protected boundary.
+
+Balanced is the default. Changing settings requires a new detection pass.
+All active source placements constrain overlapping timeline regions; an audio
+source that starts later does not veto earlier silence in another source.
+
+The transcript threshold below controls the minimum word gap shown as a hint:
 
 ```python
 # Only detect pauses longer than 1 second
 set_silence_threshold(threshold=1.0)
 
-# More sensitive — detect pauses as short as 0.3 seconds (default)
+# Show word gaps as short as 0.3 seconds
 set_silence_threshold(threshold=0.3)
 ```
 
 ### Batch Silence Removal
 
-Remove all detected silences in one operation:
+Detect and then remove the selected audio-confirmed ranges:
 
 ```python
-# Remove all silences
+detect_audio_silences()
+# Wait for detection to finish; inspect with get_transcript().
+# Apply all planned cuts, including speech protection and retained time.
 delete_transcript_silences()
 
-# Remove only silences longer than 1 second
+# Optional extra filter: planned cut length, after protection, at least 1 second
 delete_transcript_silences(min_duration=1.0)
 ```
 
@@ -273,7 +298,7 @@ Each silence removal performs a ripple delete, tightening the edit by removing
 dead air. This is especially useful for:
 
 - Interview footage with long pauses
-- Podcast editing (removing "ums" and dead air)
+- Podcast editing (removing dead air; spoken fillers are preserved)
 - Tightening talking-head videos
 
 ---
