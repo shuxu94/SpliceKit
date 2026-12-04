@@ -43,6 +43,14 @@ chunk with an explicit error code.
 Missing files, missing audio tracks, invalid ranges, decode failures, and
 sample-clock mismatches return an empty word list with `error` and `errorCode`.
 
+Core ML's generic "Unable to compute ... prediction using ML Program" error
+gets one recovery attempt: reload the same cached model and retry the exact
+audio samples with the same decoding options. Successful inference, invalid
+inputs, cancellation, and unrelated errors do not trigger recovery. A second
+failure remains an error, with no partial words returned for that chunk.
+`predictionRecoveryAttempts` records the attempt count; terminal errors also
+include `errorDomain` and `errorNativeCode` for diagnosis.
+
 ## Diagnostics and tests
 
 The default Core ML compute selection is unchanged. For a diagnostic run on a

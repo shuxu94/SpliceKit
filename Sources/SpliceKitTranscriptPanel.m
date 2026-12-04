@@ -18,6 +18,7 @@
 //
 
 #import "SpliceKitTranscriptPanel.h"
+#import "SpliceKitCaptionPanel.h"
 #import "SpliceKitTranscriptDiagnostics.h"
 #import "SpliceKit.h"
 #import <AVFoundation/AVFoundation.h>
@@ -270,6 +271,54 @@ static double SpliceKitTranscript_vadCoverageDuration(double analyzedSeconds, do
     return MIN(analyzedSeconds, expectedDuration);
 }
 
+// A successful process exit is not enough: truncated or incompatible output
+// must not turn missing speech records into an all-silent source.
+static NSDictionary *SpliceKitTranscript_parseVADOutput(NSString *output) {
+    NSString *number = @"([0-9]+(?:\\.[0-9]+)?)";
+    NSRegularExpression *summaryRE = [NSRegularExpression regularExpressionWithPattern:
+        [@"^VAD_SUMMARY count=([0-9]+) audio_seconds=" stringByAppendingFormat:@"%@$", number]
+        options:0 error:nil];
+    NSRegularExpression *coreSummaryRE = [NSRegularExpression regularExpressionWithPattern:
+        @"^VAD_CORE_SUMMARY count=([0-9]+)$" options:0 error:nil];
+    NSRegularExpression *rangeRE = [NSRegularExpression regularExpressionWithPattern:
+        [NSString stringWithFormat:@"^VAD_(SEGMENT|CORE) index=([0-9]+) start=%@ end=%@$", number, number]
+        options:0 error:nil];
+    NSNumber *segmentCount = nil, *coreCount = nil;
+    double duration = 0.0;
+    NSMutableArray *speech = [NSMutableArray array], *core = [NSMutableArray array];
+    for (NSString *rawLine in [output componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSRange all = NSMakeRange(0, line.length);
+        if ([line hasPrefix:@"VAD_SUMMARY"]) {
+            NSTextCheckingResult *match = [summaryRE firstMatchInString:line options:0 range:all];
+            if (!match || segmentCount) return nil;
+            segmentCount = @([[line substringWithRange:[match rangeAtIndex:1]] integerValue]);
+            duration = [[line substringWithRange:[match rangeAtIndex:2]] doubleValue];
+        } else if ([line hasPrefix:@"VAD_CORE_SUMMARY"]) {
+            NSTextCheckingResult *match = [coreSummaryRE firstMatchInString:line options:0 range:all];
+            if (!match || coreCount) return nil;
+            coreCount = @([[line substringWithRange:[match rangeAtIndex:1]] integerValue]);
+        } else if ([line hasPrefix:@"VAD_SEGMENT"] || [line hasPrefix:@"VAD_CORE"]) {
+            NSTextCheckingResult *match = [rangeRE firstMatchInString:line options:0 range:all];
+            if (!match) return nil;
+            NSMutableArray *ranges = [[line substringWithRange:[match rangeAtIndex:1]] isEqualToString:@"CORE"] ? core : speech;
+            NSUInteger index = [[line substringWithRange:[match rangeAtIndex:2]] integerValue];
+            double start = [[line substringWithRange:[match rangeAtIndex:3]] doubleValue];
+            double end = [[line substringWithRange:[match rangeAtIndex:4]] doubleValue];
+            if (index != ranges.count + 1 || !isfinite(start) || !isfinite(end) || end <= start ||
+                (ranges.count > 0 && start < [ranges.lastObject[@"end"] doubleValue])) return nil;
+            [ranges addObject:@{@"start": @(start), @"end": @(end)}];
+        }
+    }
+    if (!segmentCount || !coreCount || !isfinite(duration) || duration <= 0.0 ||
+        segmentCount.unsignedIntegerValue != speech.count || coreCount.unsignedIntegerValue != core.count)
+        return nil;
+    for (NSArray *ranges in @[speech, core]) {
+        if (ranges.count && [ranges.lastObject[@"end"] doubleValue] > duration + 1e-6) return nil;
+    }
+    return @{@"duration": @(duration), @"speech": speech, @"core": core};
+}
+
 // A removable interval must be confirmed by both independent observations:
 // FFmpeg must classify it as quiet and VAD must classify it as non-speech.
 // The complement of an intersection is unsafe because a disagreement would
@@ -316,8 +365,9 @@ static NSDictionary *SpliceKitTranscript_planSilenceEvidence(
 
 // Silero can merge room tone and two distant pauses into one broad speech
 // segment. A sustained, deeply quiet interval is independent corroboration
-// for that disagreement. Return the whole ordinary quiet interval only when
-// deep quiet covers most of it and includes a substantial contiguous anchor.
+// for that disagreement. Only the measured deep-quiet portions are evidence:
+// a quiet majority must never authorize deleting a quieter word at either edge
+// or a short utterance inside the ordinary quiet interval.
 static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(
     NSArray<NSDictionary *> *energySilences,
     NSArray<NSDictionary *> *deepSilences,
@@ -339,32 +389,21 @@ static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(
             }
         }
         if (deepDuration >= duration * 0.50 && longestAnchor >= MIN(0.15, minimumPauseDuration))
-            [result addObject:range];
+            [result addObjectsFromArray:SpliceKitTranscript_intersectTimeRanges(@[range], deep)];
     }
     return result;
 }
 
 // A 256 ms model observation can contain both a word edge and a long pause.
-// Keep strong model observations protected unless the same observation is
-// itself dominated by sustained, independently measured deep quiet.
+// Its quiet majority cannot disprove speech in the rest of that observation.
+// Strong speech is an unconditional veto, including short utterances that the
+// duration-filtered VAD segments may omit.
 static NSArray<NSDictionary *> *SpliceKitTranscript_resolveDeepQuiet(
     NSArray<NSDictionary *> *quiet, NSArray<NSDictionary *> *deep,
     NSArray<NSDictionary *> *clearSpeech, double duration, double minimumPause) {
     NSArray *confirmed = SpliceKitTranscript_deepQuietEvidence(quiet, deep, minimumPause);
-    // The helper merges adjacent strong frames for transport. Test each
-    // original 4096/16000-second observation, not the merged speech run.
-    NSMutableArray *quietCore = [NSMutableArray array];
-    for (NSDictionary *range in clearSpeech) {
-        double end = [range[@"end"] doubleValue];
-        for (double start = [range[@"start"] doubleValue]; start < end - 1e-9; start += 0.256) {
-            NSDictionary *frame = @{@"start": @(start), @"end": @(MIN(end, start + 0.256))};
-            [quietCore addObjectsFromArray:SpliceKitTranscript_deepQuietEvidence(@[frame], deep, 0.15)];
-        }
-    }
-    NSArray *protectedCore = SpliceKitTranscript_intersectTimeRanges(clearSpeech,
-        SpliceKitTranscript_complementTimeRanges(quietCore, 0.0, duration));
     return SpliceKitTranscript_intersectTimeRanges(confirmed,
-        SpliceKitTranscript_complementTimeRanges(protectedCore, 0.0, duration));
+        SpliceKitTranscript_complementTimeRanges(clearSpeech, 0.0, duration));
 }
 
 static NSArray<NSDictionary *> *SpliceKitTranscript_combineSilencePlacements(
@@ -412,16 +451,36 @@ static NSDictionary *SpliceKitTranscript_mapSilenceCut(
     double quietStart = [quiet[@"start"] doubleValue];
     double quietEnd = [quiet[@"end"] doubleValue];
     if (quietEnd - quietStart + 1e-9 < minimumPauseDuration) return nil;
-    double start = MAX(fileStart, quietStart), end = MIN(fileEnd, quietEnd);
-    BOOL protectLeft = quietStart > fileStart + 1e-6;
-    BOOL protectRight = quietEnd < fileEnd - 1e-6;
+    // Protect source-time boundaries BEFORE clipping to a timeline placement.
+    // A trim can land inside the protected handle; it must not reset it to zero.
+    // Only source time zero proves there is no preceding speech. Keep the right
+    // handle even at the analysis endpoint, where following audio is unknown.
+    BOOL protectLeft = quietStart > 1e-6;
+    BOOL protectRight = YES;
     NSUInteger protectedEdges = protectLeft + protectRight;
     double perEdge = protectedEdges ? MAX(voicePadding, retainedPauseDuration / protectedEdges) : 0.0;
-    if (protectLeft) start = MAX(fileStart, quietStart + perEdge);
-    if (protectRight) end = MIN(fileEnd, quietEnd - perEdge);
+    double start = MAX(fileStart, quietStart + (protectLeft ? perEdge : 0.0));
+    double end = MIN(fileEnd, quietEnd - perEdge);
     if (end <= start) return nil;
     return @{@"start": @(timelineStart + start - fileStart),
              @"end": @(timelineStart + end - fileStart)};
+}
+
+// Source decoding and FCP playback can differ at edit boundaries. Independently
+// confirm the final timeline candidates against the rendered playback mix.
+// This can only shrink a plan; it never creates cuts from unanalysed audio.
+static NSArray<NSDictionary *> *SpliceKitTranscript_verifyCutsAgainstMix(
+    NSArray<NSDictionary *> *candidates, NSArray<NSDictionary *> *mixQuiet,
+    NSArray<NSDictionary *> *mixSpeech, double duration, double voicePadding) {
+    if (!isfinite(duration) || duration <= 0 || !isfinite(voicePadding) || voicePadding < 0) return @[];
+    NSMutableArray *protected = [NSMutableArray array];
+    for (NSDictionary *range in mixSpeech) {
+        [protected addObject:@{@"start": @(MAX(0.0, [range[@"start"] doubleValue] - voicePadding)),
+                               @"end": @(MIN(duration, [range[@"end"] doubleValue] + voicePadding))}];
+    }
+    NSArray *quiet = SpliceKitTranscript_intersectTimeRanges(mixQuiet,
+        SpliceKitTranscript_complementTimeRanges(protected, 0.0, duration));
+    return SpliceKitTranscript_intersectTimeRanges(candidates, quiet);
 }
 
 static NSString *SpliceKitTranscript_audioPlanFingerprint(NSArray<NSDictionary *> *clipInfos) {
@@ -4281,14 +4340,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return nil;
     }
 
-    NSRegularExpression *startRE = [NSRegularExpression regularExpressionWithPattern:@"silence_start: ([0-9.]+)" options:0 error:nil];
-    NSRegularExpression *endRE = [NSRegularExpression regularExpressionWithPattern:@"silence_end: ([0-9.]+)" options:0 error:nil];
+    NSString *timestampPattern = @"([-+]?[0-9]+(?:\\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)";
+    NSRegularExpression *startRE = [NSRegularExpression regularExpressionWithPattern:
+        [@"silence_start: " stringByAppendingString:timestampPattern] options:0 error:nil];
+    NSRegularExpression *endRE = [NSRegularExpression regularExpressionWithPattern:
+        [@"silence_end: " stringByAppendingString:timestampPattern] options:0 error:nil];
     NSMutableArray<NSDictionary *> *ranges = [NSMutableArray array];
     __block NSNumber *pendingStart = nil;
     [output enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
         NSTextCheckingResult *startMatch = [startRE firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
         if (startMatch) {
-            pendingStart = @([[line substringWithRange:[startMatch rangeAtIndex:1]] doubleValue]);
+            pendingStart = @(MAX(0.0, [[line substringWithRange:[startMatch rangeAtIndex:1]] doubleValue]));
         }
         NSTextCheckingResult *endMatch = [endRE firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
         if (endMatch && pendingStart) {
@@ -4299,8 +4361,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             pendingStart = nil;
         }
     }];
-    if (pendingStart && duration > pendingStart.doubleValue) {
-        [ranges addObject:@{@"start": pendingStart, @"end": @(duration)}];
+    if (pendingStart) {
+        // FFmpeg emits silence_end at EOF. Never extend incomplete evidence
+        // to the requested endpoint, which may include undecoded audio.
+        if (errorOut) *errorOut = @"Incomplete FFmpeg silence interval; preserving source";
+        return nil;
     }
     return ranges;
 }
@@ -4313,6 +4378,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                                    clearSpeech:(NSArray<NSDictionary *> **)clearSpeechOut
                                         error:(NSString **)errorOut {
     if (analyzedDurationOut) *analyzedDurationOut = 0.0;
+    if (clearSpeechOut) *clearSpeechOut = nil;
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = detectorPath;
     task.arguments = @[
@@ -4329,17 +4395,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (!run) return nil;
     NSString *output = [[NSString alloc] initWithData:run[@"stdout"] encoding:NSUTF8StringEncoding] ?: @"";
     NSString *diagnostic = [[NSString alloc] initWithData:run[@"stderr"] encoding:NSUTF8StringEncoding] ?: @"";
-    if ([run[@"status"] intValue] != 0 || ![output containsString:@"VAD_SUMMARY"] ||
-        ![output containsString:@"VAD_CORE_SUMMARY"]) {
-        if (errorOut) *errorOut = [NSString stringWithFormat:@"Voice activity detector failed: %@",
+    NSDictionary *parsed = SpliceKitTranscript_parseVADOutput(output);
+    if ([run[@"status"] intValue] != 0 || !parsed) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Voice activity detector failed or returned incomplete evidence; preserving source: %@",
             diagnostic.length > 600 ? [diagnostic substringFromIndex:diagnostic.length - 600] : diagnostic];
         return nil;
     }
-    NSRegularExpression *summaryRE = [NSRegularExpression regularExpressionWithPattern:
-        @"VAD_SUMMARY.*audio_seconds=([0-9.]+)" options:0 error:nil];
-    NSTextCheckingResult *summary = [summaryRE firstMatchInString:output options:0
-        range:NSMakeRange(0, output.length)];
-    double analyzedSeconds = summary ? [[output substringWithRange:[summary rangeAtIndex:1]] doubleValue] : 0.0;
+    double analyzedSeconds = [parsed[@"duration"] doubleValue];
     double coveredDuration = SpliceKitTranscript_vadCoverageDuration(analyzedSeconds, expectedDuration);
     if (coveredDuration <= 0.0) {
         if (errorOut) *errorOut = [NSString stringWithFormat:
@@ -4348,25 +4410,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     }
     if (analyzedDurationOut) *analyzedDurationOut = coveredDuration;
 
-    NSRegularExpression *segmentRE = [NSRegularExpression regularExpressionWithPattern:
-        @"VAD_SEGMENT .* start=([0-9.]+) end=([0-9.]+)" options:0 error:nil];
-    NSMutableArray *ranges = [NSMutableArray array];
-    for (NSTextCheckingResult *match in [segmentRE matchesInString:output options:0
-                                                            range:NSMakeRange(0, output.length)]) {
-        double start = [[output substringWithRange:[match rangeAtIndex:1]] doubleValue];
-        double end = [[output substringWithRange:[match rangeAtIndex:2]] doubleValue];
-        if (end > start) [ranges addObject:@{@"start": @(start), @"end": @(end)}];
-    }
-    NSRegularExpression *coreRE = [NSRegularExpression regularExpressionWithPattern:
-        @"VAD_CORE index=[0-9]+ start=([0-9.]+) end=([0-9.]+)" options:0 error:nil];
-    NSMutableArray *core = [NSMutableArray array];
-    for (NSTextCheckingResult *match in [coreRE matchesInString:output options:0 range:NSMakeRange(0, output.length)]) {
-        double start = [[output substringWithRange:[match rangeAtIndex:1]] doubleValue];
-        double end = [[output substringWithRange:[match rangeAtIndex:2]] doubleValue];
-        if (end > start) [core addObject:@{@"start": @(start), @"end": @(end)}];
-    }
-    if (clearSpeechOut) *clearSpeechOut = SpliceKitTranscript_mergeTimeRanges(core, 0.0);
-    return SpliceKitTranscript_mergeTimeRanges(ranges, 0.0);
+    if (clearSpeechOut) *clearSpeechOut = parsed[@"core"];
+    return parsed[@"speech"];
 }
 
 - (void)detectAudioSilencesWithCompletion:(void (^)(NSDictionary *result))completion {
@@ -4446,9 +4491,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSString *detectionFingerprint = SpliceKitTranscript_audioPlanFingerprint(clipInfos);
     double energyThresholdDB = self.audioSilenceNoiseDB;
     double vadThreshold = self.audioVoiceVADThreshold;
-    // Protect at least three frames even at low project frame rates, and at
-    // least 100 ms at high frame rates. This padding is applied to voice—not
-    // silence—so the resulting cut can never consume the protected handle.
+    // Keep the configured speech handle, with a floor of one frame / 30 ms.
+    // Apply it in source time before mapping and rounding cuts inward.
     double voicePadding = MAX(self.audioVoicePadding,
         MAX(kSpliceKitMinimumVoiceEdgeProtectionSeconds,
             kSpliceKitMinimumVoiceEdgeProtectionFrames * exactFrameDuration));
@@ -4527,7 +4571,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             double corroborationDB = MIN(-45.0, energyThresholdDB - 6.0);
             NSArray *deepSilence = [self ffmpegSilencesForPath:path trimStart:0.0 duration:sourceDuration
                 threshold:corroborationDB minDuration:0.01 ffmpeg:ffmpegPath error:&deepError];
-            if (deepSilence) deepSilence = SpliceKitTranscript_mergeTimeRanges(deepSilence, 0.005);
+            // Do not bridge sounds in the evidence used to override weak VAD.
+            if (deepSilence) deepSilence = SpliceKitTranscript_mergeTimeRanges(deepSilence, 0.0);
             double analyzedDuration = 0.0;
             NSArray *clearSpeech = nil;
             NSArray *speech = [self vadSpeechForPath:path detector:vadPath
@@ -4539,8 +4584,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             NSArray *analyzedRange = @[@{@"start": @0.0, @"end": @(analyzedDuration)}];
             energySilence = SpliceKitTranscript_intersectTimeRanges(energySilence, analyzedRange);
             if (deepSilence) deepSilence = SpliceKitTranscript_intersectTimeRanges(deepSilence, analyzedRange);
+            NSMutableArray *protectedSpeech = [speech mutableCopy];
+            [protectedSpeech addObjectsFromArray:clearSpeech];
             NSDictionary *evidence = SpliceKitTranscript_planSilenceEvidence(
-                energySilence, speech, analyzedDuration, minimumVoiceEvidence);
+                energySilence, protectedSpeech, analyzedDuration, minimumVoiceEvidence);
             NSMutableArray *confirmedSilence = [evidence[@"confirmed"] mutableCopy];
             NSArray *deepConfirmed = @[];
             if (deepSilence) {
@@ -4607,6 +4654,36 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
         NSArray *mappedConfirmedSilence = SpliceKitTranscript_combineSilencePlacements(
             placementsByItem, coverageByPlacement, confirmedByPlacement);
+        if (!lastError && mappedConfirmedSilence.count > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self updateStatusUI:@"Verifying cut boundaries against timeline playback audio..."];
+            });
+            NSDictionary *mix = [[SpliceKitCaptionPanel sharedPanel] renderTimelineAudioMixForDiagnostics];
+            NSString *mixPath = mix[@"path"];
+            if (mix[@"error"] || mixPath.length == 0) {
+                lastError = mix[@"error"] ?: @"Unable to verify timeline playback audio; preserving source";
+            } else {
+                @try {
+                    double mixDuration = [mix[@"duration"] doubleValue];
+                    double mixAnalyzedDuration = 0.0;
+                    NSArray *mixCore = nil;
+                    NSArray *mixSpeech = [self vadSpeechForPath:mixPath detector:vadPath threshold:vadThreshold
+                        duration:mixDuration analyzedDuration:&mixAnalyzedDuration clearSpeech:&mixCore error:&lastError];
+                    NSArray *mixQuiet = mixSpeech ? [self ffmpegSilencesForPath:mixPath trimStart:0 duration:mixDuration
+                        threshold:energyThresholdDB minDuration:0.01 ffmpeg:ffmpegPath error:&lastError] : nil;
+                    if (!mixSpeech || !mixQuiet || fabs(mixDuration - timelineDuration) > exactFrameDuration) {
+                        lastError = lastError ?: @"Timeline playback audio could not be verified; run Detect Silences again";
+                    } else {
+                        mappedConfirmedSilence = SpliceKitTranscript_verifyCutsAgainstMix(
+                            mappedConfirmedSilence, mixQuiet, mixCore, mixAnalyzedDuration, voicePadding);
+                        SpliceKit_log(@"[Transcript] Playback mix verified %lu cut ranges with %.0f ms speech protection",
+                            (unsigned long)mappedConfirmedSilence.count, voicePadding * 1000.0);
+                    }
+                } @finally {
+                    [[NSFileManager defaultManager] removeItemAtPath:mixPath.stringByDeletingLastPathComponent error:nil];
+                }
+            }
+        }
         // Never derive candidates as the complement of protected speech.
         // Unanalysed gaps and detector disagreements must remain untouched.
         NSArray *logicalCandidates = lastError ? @[] :
@@ -4663,8 +4740,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             // compatibility field and is not an invented probability.
             silence.confidence = -1.0; // agreement is a gate, not a probability
             silence.evidence = deepEvidenceUsed
-                ? @"FFmpeg quiet + deep quiet corroboration; sustained VAD disagreement resolved conservatively"
-                : @"FFmpeg quiet + VAD non-speech; detector disagreement preserved";
+                ? @"Source quiet + deep quiet corroboration; playback mix quiet and speech handles verified"
+                : @"Source quiet + VAD non-speech; playback mix quiet and speech handles verified";
             silence.confirmed = YES;
             silence.selectedForRemoval = YES;
             silence.afterWordIndex = NSNotFound;

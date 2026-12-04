@@ -2364,6 +2364,12 @@ static double SpliceKitCaption_displayEndForInterGroupGap(double segmentEnd,
     return (gap > 0.0 && gap <= maxHold) ? nextSegmentStart : segmentEnd;
 }
 
+static double SpliceKitCaption_wordDisplayEnd(double acousticEnd, double nextStart, double maxHold) {
+    // Switch highlights at the next acoustic onset, but do not leave the old
+    // word highlighted across a real pause within a manually sized group.
+    return MIN(nextStart, SpliceKitCaption_displayEndForInterGroupGap(acousticEnd, nextStart, maxHold));
+}
+
 static NSUInteger SpliceKitCaption_canonicalPositionIndex(NSArray<NSNumber *> *depths) {
     NSUInteger index = NSNotFound;
     NSUInteger best = NSUIntegerMax;
@@ -2415,7 +2421,8 @@ static NSUInteger SpliceKitCaption_canonicalPositionIndex(NSArray<NSNumber *> *d
                 SpliceKitTranscriptWord *word = seg.words[wordIndex];
                 double titleStart = word.startTime;
                 double titleEnd = (wordIndex + 1 < seg.words.count)
-                    ? seg.words[wordIndex + 1].startTime : seg.endTime;
+                    ? SpliceKitCaption_wordDisplayEnd(word.endTime,
+                        seg.words[wordIndex + 1].startTime, kInterGroupDisplayHoldMax) : seg.endTime;
                 if (wordIndex + 1 == seg.words.count && displayEnd > titleEnd) {
                     titleEnd = displayEnd;
                 }
@@ -2880,12 +2887,12 @@ static NSString *SpliceKitCaption_isoTimestampNow(void) {
         [validWords addObject:word];
     }
 
-    [validWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
+    // Equal onsets are common with coarse or fallback alignment. Preserve the
+    // recognizer's token order instead of sorting a phrase by duration/text.
+    [validWords sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
         if (a.startTime < b.startTime) return NSOrderedAscending;
         if (a.startTime > b.startTime) return NSOrderedDescending;
-        if (a.endTime < b.endTime) return NSOrderedAscending;
-        if (a.endTime > b.endTime) return NSOrderedDescending;
-        return [(a.text ?: @"") compare:(b.text ?: @"") options:NSCaseInsensitiveSearch];
+        return NSOrderedSame;
     }];
 
     // Preserve each model range exactly. Overlap is a quality signal for the
@@ -2965,6 +2972,14 @@ static NSString *SpliceKitCaption_isoTimestampNow(void) {
 }
 
 - (void)transcriptionFailedWithError:(NSString *)error {
+    // The previous words remain available for recovery, but the attempted job
+    // may already have recorded a NEW rendered-audio fingerprint. Never let
+    // generation validate those old timings against the failed job's audio.
+    self.transcribedAudioFingerprint = nil;
+    self.transcribedAudioDuration = 0;
+    self.transcribedAudioSampleRate = 0;
+    self.transcriptionEngineUsed = nil;
+    self.transcribedAtISO = nil;
     self.transcriptionInFlight = NO;
     self.status = SpliceKitCaptionStatusError;
     self.errorMessage = error;
@@ -5563,6 +5578,23 @@ static NSString *SpliceKitCaption_stableChunkID(NSString *file, int64_t startSam
 
 #pragma mark - Word Grouping
 
+static BOOL SpliceKitCaption_endsPhrase(NSString *text, BOOL includeClause) {
+    // Closing quotes/brackets belong to the preceding punctuation, including
+    // the curly quotes commonly returned by speech recognizers.
+    NSCharacterSet *closing = [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n\"'”’»)]}」』】"];
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:closing];
+    if (trimmed.length == 0) return NO;
+    NSCharacterSet *punctuation = [NSCharacterSet characterSetWithCharactersInString:
+        includeClause ? @".!?;:,。！？；：，…" : @".!?;。！？；…"];
+    return [punctuation characterIsMember:[trimmed characterAtIndex:trimmed.length - 1]];
+}
+
+static BOOL SpliceKitCaption_speakerChanged(SpliceKitTranscriptWord *left, SpliceKitTranscriptWord *right) {
+    NSString *a = left.speaker, *b = right.speaker;
+    return a.length && b.length && [a caseInsensitiveCompare:@"Unknown"] != NSOrderedSame &&
+        [b caseInsensitiveCompare:@"Unknown"] != NSOrderedSame && ![a isEqualToString:b];
+}
+
 - (void)regroupSegments {
     // Don't let an RPC-driven regroup (captions.setGrouping) swap segments out
     // from under an in-flight generation — the build loop indexes segments by
@@ -5591,12 +5623,20 @@ static NSString *SpliceKitCaption_stableChunkID(NSString *file, int64_t startSam
     for (NSUInteger i = 0; i < words.count; i++) {
         SpliceKitTranscriptWord *word = words[i];
         BOOL shouldBreak = NO;
+        BOOL compactGrouping = self.groupingMode == SpliceKitCaptionGroupingSocial ||
+                               self.groupingMode == SpliceKitCaptionGroupingByWordCount;
+        double silenceThreshold = compactGrouping ? 0.5 : 1.0;
 
-        // Force break on silence gaps (0.5s for social, 1.0s for others)
+        // Keep speaker turns and unaligned segment text out of a word-level
+        // phrase. One fallback should not disable highlighting for its neighbors.
         if (group.count > 0) {
-            double gap = word.startTime - ((SpliceKitTranscriptWord *)group.lastObject).endTime;
-            double silenceThreshold = (self.groupingMode == SpliceKitCaptionGroupingSocial) ? 0.5 : 1.0;
-            if (gap > silenceThreshold) shouldBreak = YES;
+            SpliceKitTranscriptWord *previous = group.lastObject;
+            double gap = word.startTime - previous.endTime;
+            shouldBreak = gap >= silenceThreshold || SpliceKitCaption_speakerChanged(previous, word) ||
+                previous.displayAsSegment || word.displayAsSegment ||
+                [previous.timingQuality isEqualToString:@"segment-fallback"] ||
+                [word.timingQuality isEqualToString:@"segment-fallback"];
+            if (compactGrouping && SpliceKitCaption_endsPhrase(previous.text, YES)) shouldBreak = YES;
         }
 
         if (!shouldBreak && group.count > 0) {
@@ -5606,8 +5646,7 @@ static NSString *SpliceKitCaption_stableChunkID(NSString *file, int64_t startSam
                     break;
                 case SpliceKitCaptionGroupingBySentence: {
                     NSString *prevText = ((SpliceKitTranscriptWord *)group.lastObject).text;
-                    shouldBreak = [prevText hasSuffix:@"."] || [prevText hasSuffix:@"!"] ||
-                                  [prevText hasSuffix:@"?"] || [prevText hasSuffix:@";"];
+                    shouldBreak = SpliceKitCaption_endsPhrase(prevText, NO);
                     if (!shouldBreak) shouldBreak = (group.count >= 8);
                     break;
                 }
@@ -5624,14 +5663,29 @@ static NSString *SpliceKitCaption_stableChunkID(NSString *file, int64_t startSam
                 }
                 case SpliceKitCaptionGroupingSocial: {
                     // Optimized for social media: 2-3 words, break on short pauses & punctuation
-                    NSString *prevText = ((SpliceKitTranscriptWord *)group.lastObject).text;
-                    BOOL sentenceEnd = [prevText hasSuffix:@"."] || [prevText hasSuffix:@"!"]
-                                    || [prevText hasSuffix:@"?"];
                     BOOL hitMax = (group.count >= 3);
-                    shouldBreak = sentenceEnd || hitMax;
+                    NSUInteger chars = word.text.length;
+                    for (SpliceKitTranscriptWord *w in group) chars += w.text.length + 1;
+                    double span = word.endTime - ((SpliceKitTranscriptWord *)group.firstObject).startTime;
+                    shouldBreak = hitMax || chars > MAX(self.maxCharsPerSegment, 1) ||
+                        span > MAX(self.maxSecondsPerSegment, 0.1);
                     break;
                 }
             }
+        }
+
+        // Balance a phrase ending in N+1 words as (N-1)+2, rather than N+1
+        // with a one-word flash. Never balance across a pause or phrase boundary.
+        NSUInteger limit = self.groupingMode == SpliceKitCaptionGroupingSocial ? 3 : self.maxWordsPerSegment;
+        if (!shouldBreak && compactGrouping && limit >= 3 && group.count == limit - 1 && i + 1 < words.count) {
+            SpliceKitTranscriptWord *next = words[i + 1];
+            SpliceKitTranscriptWord *afterNext = i + 2 < words.count ? words[i + 2] : nil;
+            BOOL phraseEndsAfterNext = !afterNext || SpliceKitCaption_endsPhrase(next.text, YES) ||
+                afterNext.startTime - next.endTime >= silenceThreshold || SpliceKitCaption_speakerChanged(next, afterNext);
+            if (phraseEndsAfterNext && !SpliceKitCaption_endsPhrase(word.text, YES) &&
+                next.startTime - word.endTime < silenceThreshold && !SpliceKitCaption_speakerChanged(word, next) &&
+                !word.displayAsSegment && !next.displayAsSegment &&
+                ![next.timingQuality isEqualToString:@"segment-fallback"]) shouldBreak = YES;
         }
 
         if (shouldBreak && group.count > 0) {
@@ -5659,7 +5713,8 @@ static NSString *SpliceKitCaption_stableChunkID(NSString *file, int64_t startSam
     SpliceKitCaptionSegment *seg = [[SpliceKitCaptionSegment alloc] init];
     seg.words = [words copy];
     seg.startTime = ((SpliceKitTranscriptWord *)words.firstObject).startTime;
-    seg.endTime = ((SpliceKitTranscriptWord *)words.lastObject).endTime;
+    seg.endTime = seg.startTime;
+    for (SpliceKitTranscriptWord *word in words) seg.endTime = MAX(seg.endTime, word.endTime);
     seg.duration = seg.endTime - seg.startTime;
     NSMutableArray *texts = [NSMutableArray array];
     for (SpliceKitTranscriptWord *w in words) { [texts addObject:w.text ?: @""]; }
@@ -6751,6 +6806,26 @@ static BOOL SpliceKitCaption_generatorTextFieldsLoaded(id titleObject) {
     } @catch (__unused NSException *e) {
         return NO;
     }
+}
+
+// Only request/check loading here. Motion completes title setup through deferred
+// main-thread work, so waiting or pumping a nested run loop inside this call can
+// prevent that completion from running. The generation worker polls between
+// separate main-thread calls instead. Never restart an existing Motion document:
+// doing so invalidates the cached parameter channels used by XML export.
+static BOOL SpliceKitCaption_prepareGeneratedTextFields(NSArray *titleInfos, id sequence) {
+    if (SpliceKitCaption_currentSequence() != sequence) return NO;
+    BOOL ready = YES;
+    for (NSDictionary *info in titleInfos) {
+        id title = info[@"title"];
+        if (SpliceKitCaption_generatorTextFieldsLoaded(title)) continue;
+        ready = NO;
+        id effect = [title respondsToSelector:NSSelectorFromString(@"effect")]
+            ? ((id (*)(id, SEL))objc_msgSend)(title, NSSelectorFromString(@"effect")) : nil;
+        SEL priority = NSSelectorFromString(@"increaseBackgroundLoadPriority");
+        if ([effect respondsToSelector:priority]) ((void (*)(id, SEL))objc_msgSend)(effect, priority);
+    }
+    return ready;
 }
 
 static BOOL SpliceKitCaption_setRuntimeGeneratorDuration(id generator,
@@ -8014,6 +8089,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     // Wrap every timeline mutation (paste, text/position application, old-storyline
     // removal, rollback) in ONE undo group, so a bad batch is a single Cmd+Z away.
     __block BOOL undoGroupOpened = NO;
+    __block id generationUndoManager = nil;
     SpliceKit_executeOnMainThread(^{
         id um = SpliceKitCaption_undoManager();
         if (!um) return;
@@ -8022,6 +8098,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         @try {
             ((void (*)(id, SEL))objc_msgSend)(um, beginSel);
             undoGroupOpened = YES;
+            generationUndoManager = um;
             SEL nameSel = NSSelectorFromString(@"setActionName:");
             if ([um respondsToSelector:nameSel]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(um, nameSel, @"SpliceKit Captions");
@@ -8144,12 +8221,40 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     }
 
     if (titlesLanded) {
+        // Leave FCP's main run loop free to finish the asynchronous Motion loads.
+        // Keep the existing undo group and old captions until verification passes.
+        __block BOOL textFieldsReady = NO;
+        __block BOOL loadSequenceChanged = NO;
+        NSDate *loadStarted = [NSDate date];
+        // A cold Motion cache can take longer for hundreds of titles. This wait
+        // is on the generation worker; FCP remains responsive throughout.
+        NSDate *loadDeadline = [NSDate dateWithTimeIntervalSinceNow:45.0];
+        do {
+            SpliceKit_executeOnMainThread(^{
+                id sequence = SpliceKitCaption_currentSequence();
+                if (!sequence || sequence != self.generationJobSequence) {
+                    loadSequenceChanged = YES;
+                    return;
+                }
+                id primary = SpliceKitCaption_primaryObjectForSequence(sequence);
+                NSArray *titles = SpliceKitCaption_newTitleInfos(sequence, primary, prePasteStorylines);
+                textFieldsReady = titles.count == (NSUInteger)titleCount &&
+                    SpliceKitCaption_prepareGeneratedTextFields(titles, sequence);
+            });
+            if (textFieldsReady || loadSequenceChanged || [loadDeadline timeIntervalSinceNow] <= 0) break;
+            [NSThread sleepForTimeInterval:0.1];
+        } while (YES);
+        SpliceKit_log(@"[Captions][Native] Motion fields ready=%@ after %.2fs for %d titles",
+                      textFieldsReady ? @"YES" : @"NO", -[loadStarted timeIntervalSinceNow], titleCount);
         SpliceKit_executeOnMainThread(^{
             @try {
                 id tm = SpliceKit_getActiveTimelineModule();
                 if (!tm) return;
                 id seq = ((id (*)(id, SEL))objc_msgSend)(tm, NSSelectorFromString(@"sequence"));
-                if (!seq) return;
+                if (!seq || seq != self.generationJobSequence) {
+                    [timingMismatches addObject:@{@"reason": @"projectChangedDuringTitleLoad"}];
+                    return;
+                }
                 id primary = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"primaryObject"));
                 if (!primary) return;
                 NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primary, NSSelectorFromString(@"containedItems"));
@@ -8174,6 +8279,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                 // excluded by pointer identity from the pre-paste snapshot.
                 NSArray *titleInfos = SpliceKitCaption_newTitleInfos(seq, primary, prePasteStorylines);
                 verifiedTitleCount = (int)titleInfos.count;
+                if (!SpliceKitCaption_prepareGeneratedTextFields(titleInfos, seq)) {
+                    [timingMismatches addObject:@{@"reason": @"textFieldsNotReady"}];
+                    return;
+                }
 
                 double oneFrame = (double)MAX(fdN, 1) / (double)MAX(fdD, 1);
                 double tolerance = oneFrame + 1e-6;
@@ -8233,18 +8342,6 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                     NSString *expectedText = entry[@"text"];
                     NSNumber *activeWordIndex = entry[@"activeWordIndex"];
                     NSArray *displayWords = [entry[@"words"] isKindOfClass:[NSArray class]] ? entry[@"words"] : nil;
-
-                    // Reload Motion template so channel edits stick
-                    @try {
-                        SEL effectSel = NSSelectorFromString(@"effect");
-                        if ([title respondsToSelector:effectSel]) {
-                            id eff = ((id (*)(id, SEL))objc_msgSend)(title, effectSel);
-                            SEL reloadSel = NSSelectorFromString(@"reloadMicaDocument");
-                            if (eff && [eff respondsToSelector:reloadSel]) {
-                                ((void (*)(id, SEL))objc_msgSend)(eff, reloadSel);
-                            }
-                        }
-                    } @catch (NSException *e) {}
 
                     if (expectedText.length > 0) {
                         @try {
@@ -8378,7 +8475,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         // SUCCESS: only now is it safe to remove superseded caption storylines.
         SpliceKit_executeOnMainThread(^{
             id sequence = SpliceKitCaption_currentSequence();
-            if (!sequence) return;
+            if (!sequence || sequence != self.generationJobSequence) return;
             removedExistingCaptionCollections =
                 SpliceKitCaption_removeSpecificStorylines(sequence, prePasteStorylines ?: @[]);
             if (removedExistingCaptionCollections > 0) {
@@ -8395,7 +8492,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         __block NSUInteger rolledBackStorylines = 0;
         SpliceKit_executeOnMainThread(^{
             id sequence = SpliceKitCaption_currentSequence();
-            if (!sequence) return;
+            if (!sequence || sequence != self.generationJobSequence) return;
             NSArray *nowCollections = SpliceKitCaption_allAnchoredCollections(sequence);
             NSMutableArray *newCollections = [NSMutableArray array];
             for (id collection in nowCollections) {
@@ -8417,7 +8514,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     // all collapse into a single undoable "SpliceKit Captions" action).
     if (undoGroupOpened) {
         SpliceKit_executeOnMainThread(^{
-            id um = SpliceKitCaption_undoManager();
+            id um = generationUndoManager;
             SEL endSel = NSSelectorFromString(@"endUndoGrouping");
             if (!um || ![um respondsToSelector:endSel]) return;
             @try {
@@ -8854,7 +8951,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
         // Title starts when this word starts, ends when next word starts (or segment ends)
         double titleStart = word.startTime;
-        double titleEnd = (i + 1 < words.count) ? words[i + 1].startTime : seg.endTime;
+        double titleEnd = (i + 1 < words.count)
+            ? SpliceKitCaption_wordDisplayEnd(word.endTime, words[i + 1].startTime, 0.45) : seg.endTime;
         if (!isfinite(titleEnd) || titleEnd <= titleStart) {
             titleEnd = titleStart + ((double)MAX(fdN, 1) / (double)MAX(fdD, 1));
         }

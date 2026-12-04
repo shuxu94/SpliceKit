@@ -1,5 +1,6 @@
 import Foundation
 import FluidAudio
+import ParakeetTimingCore
 
 // Usage:
 //   parakeet-transcriber <audio-file> [--progress] [--speakers] [--model v2|v3|110m]
@@ -393,6 +394,7 @@ Task {
         // even when the same file appears multiple times (per-clip captioning) or
         // some entries fail.
         var resultByIndex: [Int: ASRResult] = [:]
+        var tailByIndex: [Int: (result: ASRResult, offset: Double, duration: Double)] = [:]
         for (index, entry) in batchEntries.enumerated() {
             let fileURL = URL(fileURLWithPath: entry.file)
             guard FileManager.default.fileExists(atPath: entry.file) else {
@@ -417,6 +419,17 @@ Task {
                 var decoderState = try TdtDecoderState()
                 let result = try await manager.transcribe(samples, decoderState: &decoderState)
                 resultByIndex[index] = result
+                if let tailStart = ParakeetTailRecovery.startSample(
+                    words: extractWords(from: result), sampleCount: samples.count) {
+                    do {
+                        var tailState = try TdtDecoderState()
+                        let tail = try await manager.transcribe(Array(samples[tailStart...]), decoderState: &tailState)
+                        tailByIndex[index] = (tail, Double(tailStart) / 16000, Double(samples.count) / 16000)
+                    } catch {
+                        // A failed optional recovery cannot discard valid primary words.
+                        printError("Ending re-decode failed; keeping primary transcript: \(error.localizedDescription)")
+                    }
+                }
             } catch {
                 printError("Skipping \(entry.file): \(error.localizedDescription)")
                 continue
@@ -462,9 +475,23 @@ Task {
             let startEcho = entry.start ?? -1
             if let result = resultByIndex[index] {
                 let speakerSegments = diarizationMap[entry.file] ?? []
-                let words = extractWords(from: result, speakerSegments: speakerSegments)
+                var words = extractWords(from: result, speakerSegments: speakerSegments)
+                let primaryCount = words.count
+                if let tail = tailByIndex[index] {
+                    words = ParakeetTailRecovery.append(existing: words, recovered: extractWords(from: tail.result),
+                                                       offset: tail.offset, duration: tail.duration)
+                    for i in primaryCount..<words.count {
+                        let middle = ((floatValue(words[i]["startTime"]) ?? 0) +
+                                      (floatValue(words[i]["endTime"]) ?? 0)) / 2
+                        if let speaker = speakerSegments.first(where: {
+                            middle >= $0.startTimeSeconds && middle <= $0.endTimeSeconds
+                        }) { words[i]["speaker"] = speaker.speakerId }
+                    }
+                }
                 if batchMode {
-                    allResults.append(["file": entry.file, "start": startEcho, "words": words])
+                    allResults.append(["file": entry.file, "start": startEcho, "words": words,
+                                       "tailRecoveryAttempted": tailByIndex[index] != nil,
+                                       "tailRecoveredWordCount": words.count - primaryCount])
                 } else {
                     allResults = words
                 }

@@ -13,13 +13,17 @@ let package = Package(
         .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.12.0"),
     ],
     targets: [
+        .target(name: "ParakeetTimingCore", path: "TimingCore"),
         .executableTarget(
             name: "parakeet-transcriber",
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
+                "ParakeetTimingCore",
             ],
             path: "Sources"
         ),
+        .executableTarget(name: "parakeet-timing-tests", dependencies: ["ParakeetTimingCore"],
+                          path: "Tests", resources: [.copy("Fixtures")]),
         .executableTarget(
             name: "voice-activity-detector",
             dependencies: [

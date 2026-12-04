@@ -787,6 +787,7 @@ func makeDecodeOptions() -> DecodingOptions {
         task: .transcribe,
         language: nil,
         temperature: 0.0,
+        skipSpecialTokens: true,
         wordTimestamps: true,
         logProbThreshold: -1.5,
         noSpeechThreshold: nil,
@@ -819,7 +820,7 @@ Task {
             download: false
         )
 
-        let whisper: WhisperKit
+        var whisper: WhisperKit
         do {
             whisper = try await WhisperKit(config)
         } catch {
@@ -884,6 +885,7 @@ Task {
             task: .transcribe,
             language: nil,
             temperature: 0.0,
+            skipSpecialTokens: true,
             wordTimestamps: true,
             logProbThreshold: -1.5,
             noSpeechThreshold: nil,
@@ -918,6 +920,7 @@ Task {
                 return result
             }
 
+            var predictionRecoveryAttempts = 0
             do {
                 let decoded: DecodedAudio
                 if let cached = decodedAudioCache[entry.file] {
@@ -930,8 +933,20 @@ Task {
                 guard !slice.samples.isEmpty else {
                     throw AudioDecodeError.invalidChunk("decoded chunk contains no samples")
                 }
-                let transcription = try await whisper.transcribe(audioArray: slice.samples,
-                                                                  decodeOptions: sharedOptions)
+                let transcription: [TranscriptionResult] = try await WhisperPredictionRecovery.run {
+                    try await whisper.transcribe(audioArray: slice.samples, decodeOptions: sharedOptions)
+                } reload: { error in
+                    predictionRecoveryAttempts += 1
+                    let nativeError = error as NSError
+                    printError("Core ML prediction failed for \(chunkId) (\(nativeError.domain):\(nativeError.code)); reloading the same model for one retry: \(error.localizedDescription)")
+                    if showProgress { reportProgress(0.68, "Reloading \(prettyName) after a prediction error; retrying this chunk once...") }
+                    let modelFolder = whisper.modelFolder
+                    await whisper.unloadModels()
+                    let replacement = try await WhisperKit(config)
+                    replacement.modelFolder = modelFolder
+                    try await replacement.loadModels()
+                    whisper = replacement
+                }
                 var words = extractWords(from: transcription)
                 let stats = await refineSuspiciousWords(&words, samples: slice.samples,
                                                         whisper: whisper,
@@ -961,6 +976,7 @@ Task {
                     "refinementAccepted": stats.accepted,
                     "refinementRejected": stats.rejected,
                     "fallbackWordCount": fallbackCount,
+                    "predictionRecoveryAttempts": predictionRecoveryAttempts,
                 ]
                 if let ownershipStart = entry.ownershipStartSample {
                     result["ownershipStartSample"] = ownershipStart
@@ -978,6 +994,9 @@ Task {
             } catch {
                 result["words"] = [] as [Any]
                 result["error"] = error.localizedDescription
+                result["errorDomain"] = (error as NSError).domain
+                result["errorNativeCode"] = (error as NSError).code
+                result["predictionRecoveryAttempts"] = predictionRecoveryAttempts
                 let code: String
                 switch error {
                 case AudioDecodeError.noAudioTrack:

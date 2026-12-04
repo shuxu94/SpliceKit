@@ -130,9 +130,15 @@ func run() throws {
     print("whisper-timing-tests: PASS")
 }
 
-do {
-    try run()
-} catch {
-    FileHandle.standardError.write("whisper-timing-tests: FAIL: \(error)\n".data(using: .utf8)!)
-    exit(1)
+@main
+struct TimingTests {
+    static func main() async {
+        do {
+            try run()
+            try await runPredictionRecoveryTests()
+        } catch {
+            FileHandle.standardError.write("whisper-timing-tests: FAIL: \(error)\n".data(using: .utf8)!)
+            exit(1)
+        }
+    }
 }
