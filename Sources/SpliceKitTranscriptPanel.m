@@ -260,6 +260,16 @@ static NSDictionary *SpliceKitTranscript_runTaskWithFileOutput(
     return @{ @"status": @(status), @"stdout": stdoutData, @"stderr": stderrData };
 }
 
+// Container audio can end slightly before the video endpoint (for example an
+// AAC packet boundary). Accept at most 50 ms, independent of source length,
+// and return only the duration actually decoded; the tail is never evidence.
+static double SpliceKitTranscript_vadCoverageDuration(double analyzedSeconds, double expectedDuration) {
+    if (!isfinite(analyzedSeconds) || !isfinite(expectedDuration) ||
+        analyzedSeconds <= 0.0 || expectedDuration <= 0.0 ||
+        expectedDuration - analyzedSeconds > 0.05 + 1e-9) return 0.0;
+    return MIN(analyzedSeconds, expectedDuration);
+}
+
 // A removable interval must be confirmed by both independent observations:
 // FFmpeg must classify it as quiet and VAD must classify it as non-speech.
 // The complement of an intersection is unsafe because a disagreement would
@@ -332,6 +342,29 @@ static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(
             [result addObject:range];
     }
     return result;
+}
+
+// A 256 ms model observation can contain both a word edge and a long pause.
+// Keep strong model observations protected unless the same observation is
+// itself dominated by sustained, independently measured deep quiet.
+static NSArray<NSDictionary *> *SpliceKitTranscript_resolveDeepQuiet(
+    NSArray<NSDictionary *> *quiet, NSArray<NSDictionary *> *deep,
+    NSArray<NSDictionary *> *clearSpeech, double duration, double minimumPause) {
+    NSArray *confirmed = SpliceKitTranscript_deepQuietEvidence(quiet, deep, minimumPause);
+    // The helper merges adjacent strong frames for transport. Test each
+    // original 4096/16000-second observation, not the merged speech run.
+    NSMutableArray *quietCore = [NSMutableArray array];
+    for (NSDictionary *range in clearSpeech) {
+        double end = [range[@"end"] doubleValue];
+        for (double start = [range[@"start"] doubleValue]; start < end - 1e-9; start += 0.256) {
+            NSDictionary *frame = @{@"start": @(start), @"end": @(MIN(end, start + 0.256))};
+            [quietCore addObjectsFromArray:SpliceKitTranscript_deepQuietEvidence(@[frame], deep, 0.15)];
+        }
+    }
+    NSArray *protectedCore = SpliceKitTranscript_intersectTimeRanges(clearSpeech,
+        SpliceKitTranscript_complementTimeRanges(quietCore, 0.0, duration));
+    return SpliceKitTranscript_intersectTimeRanges(confirmed,
+        SpliceKitTranscript_complementTimeRanges(protectedCore, 0.0, duration));
 }
 
 static NSArray<NSDictionary *> *SpliceKitTranscript_combineSilencePlacements(
@@ -4276,7 +4309,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                                      detector:(NSString *)detectorPath
                                      threshold:(double)threshold
                                      duration:(double)expectedDuration
+                              analyzedDuration:(double *)analyzedDurationOut
+                                   clearSpeech:(NSArray<NSDictionary *> **)clearSpeechOut
                                         error:(NSString **)errorOut {
+    if (analyzedDurationOut) *analyzedDurationOut = 0.0;
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = detectorPath;
     task.arguments = @[
@@ -4293,7 +4329,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (!run) return nil;
     NSString *output = [[NSString alloc] initWithData:run[@"stdout"] encoding:NSUTF8StringEncoding] ?: @"";
     NSString *diagnostic = [[NSString alloc] initWithData:run[@"stderr"] encoding:NSUTF8StringEncoding] ?: @"";
-    if ([run[@"status"] intValue] != 0 || ![output containsString:@"VAD_SUMMARY"]) {
+    if ([run[@"status"] intValue] != 0 || ![output containsString:@"VAD_SUMMARY"] ||
+        ![output containsString:@"VAD_CORE_SUMMARY"]) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"Voice activity detector failed: %@",
             diagnostic.length > 600 ? [diagnostic substringFromIndex:diagnostic.length - 600] : diagnostic];
         return nil;
@@ -4303,14 +4340,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSTextCheckingResult *summary = [summaryRE firstMatchInString:output options:0
         range:NSMakeRange(0, output.length)];
     double analyzedSeconds = summary ? [[output substringWithRange:[summary rangeAtIndex:1]] doubleValue] : 0.0;
-    // Permit only a small decoder timestamp tolerance. A percentage would
-    // allow minutes of an hour-long source to go unanalysed and still permit
-    // destructive edits in that tail.
-    if (expectedDuration > 0.0 && analyzedSeconds + 0.01 < expectedDuration) {
+    double coveredDuration = SpliceKitTranscript_vadCoverageDuration(analyzedSeconds, expectedDuration);
+    if (coveredDuration <= 0.0) {
         if (errorOut) *errorOut = [NSString stringWithFormat:
             @"Voice activity detector covered only %.2fs of %.2fs; preserving source", analyzedSeconds, expectedDuration];
         return nil;
     }
+    if (analyzedDurationOut) *analyzedDurationOut = coveredDuration;
 
     NSRegularExpression *segmentRE = [NSRegularExpression regularExpressionWithPattern:
         @"VAD_SEGMENT .* start=([0-9.]+) end=([0-9.]+)" options:0 error:nil];
@@ -4321,6 +4357,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         double end = [[output substringWithRange:[match rangeAtIndex:2]] doubleValue];
         if (end > start) [ranges addObject:@{@"start": @(start), @"end": @(end)}];
     }
+    NSRegularExpression *coreRE = [NSRegularExpression regularExpressionWithPattern:
+        @"VAD_CORE index=[0-9]+ start=([0-9.]+) end=([0-9.]+)" options:0 error:nil];
+    NSMutableArray *core = [NSMutableArray array];
+    for (NSTextCheckingResult *match in [coreRE matchesInString:output options:0 range:NSMakeRange(0, output.length)]) {
+        double start = [[output substringWithRange:[match rangeAtIndex:1]] doubleValue];
+        double end = [[output substringWithRange:[match rangeAtIndex:2]] doubleValue];
+        if (end > start) [core addObject:@{@"start": @(start), @"end": @(end)}];
+    }
+    if (clearSpeechOut) *clearSpeechOut = SpliceKitTranscript_mergeTimeRanges(core, 0.0);
     return SpliceKitTranscript_mergeTimeRanges(ranges, 0.0);
 }
 
@@ -4469,27 +4514,44 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             // Normal agreement or sustained deep quiet can confirm a pause.
             // Other detector disagreement remains protected.
             NSArray *energySilence = [self ffmpegSilencesForPath:path trimStart:0.0 duration:sourceDuration
-                threshold:energyThresholdDB minDuration:minimumPauseDuration ffmpeg:ffmpegPath error:&lastError];
+                threshold:energyThresholdDB minDuration:0.01 ffmpeg:ffmpegPath error:&lastError];
             if (!energySilence) break;
+            // Join sub-frame noise spikes before enforcing the user's pause
+            // duration. Filtering in FFmpeg first loses the short trailing
+            // piece of an otherwise continuous pause after a transient.
+            energySilence = SpliceKitTranscript_mergeTimeRanges(energySilence, 0.005);
             NSString *deepError = nil;
+            // Require at least 6 dB of extra quiet relative to the chosen
+            // energy gate, and never a corroboration threshold above -45 dB.
+            // A fixed -50 dB gate misses room-tone pauses on camera recordings.
+            double corroborationDB = MIN(-45.0, energyThresholdDB - 6.0);
             NSArray *deepSilence = [self ffmpegSilencesForPath:path trimStart:0.0 duration:sourceDuration
-                threshold:-50.0 minDuration:0.05 ffmpeg:ffmpegPath error:&deepError];
+                threshold:corroborationDB minDuration:0.01 ffmpeg:ffmpegPath error:&deepError];
+            if (deepSilence) deepSilence = SpliceKitTranscript_mergeTimeRanges(deepSilence, 0.005);
+            double analyzedDuration = 0.0;
+            NSArray *clearSpeech = nil;
             NSArray *speech = [self vadSpeechForPath:path detector:vadPath
-                threshold:vadThreshold duration:sourceDuration error:&lastError];
+                threshold:vadThreshold duration:sourceDuration analyzedDuration:&analyzedDuration
+                clearSpeech:&clearSpeech error:&lastError];
             if (!speech) break;
+            // Bound both ordinary and deep-quiet evidence to decoded audio.
+            // Deep corroboration must not bypass protection of the missing tail.
+            NSArray *analyzedRange = @[@{@"start": @0.0, @"end": @(analyzedDuration)}];
+            energySilence = SpliceKitTranscript_intersectTimeRanges(energySilence, analyzedRange);
+            if (deepSilence) deepSilence = SpliceKitTranscript_intersectTimeRanges(deepSilence, analyzedRange);
             NSDictionary *evidence = SpliceKitTranscript_planSilenceEvidence(
-                energySilence, speech, sourceDuration, minimumVoiceEvidence);
+                energySilence, speech, analyzedDuration, minimumVoiceEvidence);
             NSMutableArray *confirmedSilence = [evidence[@"confirmed"] mutableCopy];
             NSArray *deepConfirmed = @[];
             if (deepSilence) {
-                deepConfirmed = SpliceKitTranscript_deepQuietEvidence(
-                    energySilence, deepSilence, minimumPauseDuration);
+                deepConfirmed = SpliceKitTranscript_resolveDeepQuiet(
+                    energySilence, deepSilence, clearSpeech, analyzedDuration, minimumPauseDuration);
                 [confirmedSilence addObjectsFromArray:deepConfirmed];
                 confirmedSilence = [SpliceKitTranscript_mergeTimeRanges(confirmedSilence, 0.0) mutableCopy];
             }
             NSArray *unresolved = SpliceKitTranscript_intersectTimeRanges(
                 evidence[@"uncertain"], SpliceKitTranscript_complementTimeRanges(
-                    deepConfirmed, 0.0, sourceDuration));
+                    deepConfirmed, 0.0, analyzedDuration));
             uncertainCount += unresolved.count;
             for (NSDictionary *range in unresolved) {
                 [uncertaintyEvidence addObject:@{@"source": path,

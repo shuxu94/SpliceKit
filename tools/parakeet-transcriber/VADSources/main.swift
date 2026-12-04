@@ -25,6 +25,7 @@ struct Options {
     var minSilenceMS = 300.0
     var maxSpeechSeconds = 1000.0
     var paddingMS = 0.0
+    var emitFrames = false
 }
 
 func parseOptions() throws -> Options {
@@ -34,7 +35,7 @@ func parseOptions() throws -> Options {
         throw VoiceActivityDetectorError.usage(
             "Usage: voice-activity-detector [vad-analyze] <audio-file> [--threshold N] "
             + "[--neg-threshold N] [--min-speech-ms N] [--min-silence-ms N] "
-            + "[--max-speech-s N] [--pad-ms N]"
+            + "[--max-speech-s N] [--pad-ms N] [--emit-frames 0|1]"
         )
     }
 
@@ -70,6 +71,8 @@ func parseOptions() throws -> Options {
             // Accepted for compatibility with the ground-truth planner. The
             // production helper always uses CPU + Neural Engine.
             break
+        case "--emit-frames":
+            options.emitFrames = value == "1" || value == "true"
         default:
             throw VoiceActivityDetectorError.usage("Unknown option: \(flag)")
         }
@@ -142,6 +145,26 @@ func decodeAudioTo16kMono(path: String) async throws -> [Float] {
     }
 }
 
+// Broad hysteresis segments can bridge quiet room tone. Keep the model's
+// strong speech observations separate so energy corroboration cannot erase
+// them when resolving those disagreements.
+func clearSpeechRanges(probabilities: [Float], sampleCount: Int, sampleRate: Int,
+                       chunkSize: Int, threshold: Float) -> [(start: Double, end: Double)] {
+    var ranges: [(start: Double, end: Double)] = []
+    for (index, probability) in probabilities.enumerated() {
+        guard probability >= max(0.5, threshold) else { continue }
+        let start = Double(index * chunkSize) / Double(sampleRate)
+        let end = Double(min(sampleCount, (index + 1) * chunkSize)) / Double(sampleRate)
+        guard end > start else { continue }
+        if let last = ranges.last, abs(last.end - start) < 1e-9 {
+            ranges[ranges.count - 1].end = end
+        } else {
+            ranges.append((start: start, end: end))
+        }
+    }
+    return ranges
+}
+
 @main
 struct VoiceActivityDetector {
     static func main() async {
@@ -159,7 +182,11 @@ struct VoiceActivityDetector {
                 minSilenceDuration: max(0, options.minSilenceMS) / 1000.0,
                 maxSpeechDuration: max(0.001, options.maxSpeechSeconds),
                 speechPadding: max(0, options.paddingMS) / 1000.0,
-                negativeThreshold: options.negativeThreshold
+                negativeThreshold: options.negativeThreshold,
+                // FluidAudio derives the positive threshold from the negative
+                // threshold plus this offset. Its default offset otherwise
+                // silently forces every preset to 0.25.
+                negativeThresholdOffset: max(0, options.threshold - options.negativeThreshold)
             )
             let segments = await manager.segmentSpeech(
                 from: results,
@@ -167,7 +194,21 @@ struct VoiceActivityDetector {
                 config: config
             )
             let seconds = Double(samples.count) / Double(VadManager.sampleRate)
+            if options.emitFrames {
+                for (index, result) in results.enumerated() {
+                    let start = Double(index * VadManager.chunkSize) / Double(VadManager.sampleRate)
+                    let end = min(seconds, start + Double(VadManager.chunkSize) / Double(VadManager.sampleRate))
+                    print("VAD_FRAME start=\(String(format: "%.6f", start)) end=\(String(format: "%.6f", end)) probability=\(String(format: "%.6f", result.probability))")
+                }
+            }
             print("VAD_SUMMARY count=\(segments.count) audio_seconds=\(String(format: "%.6f", seconds))")
+            let core = clearSpeechRanges(probabilities: results.map { $0.probability },
+                                        sampleCount: samples.count, sampleRate: VadManager.sampleRate,
+                                        chunkSize: VadManager.chunkSize, threshold: options.threshold)
+            print("VAD_CORE_SUMMARY count=\(core.count)")
+            for (index, range) in core.enumerated() {
+                print("VAD_CORE index=\(index + 1) start=\(String(format: "%.6f", range.start)) end=\(String(format: "%.6f", range.end))")
+            }
             for (index, segment) in segments.enumerated() {
                 print("VAD_SEGMENT index=\(index + 1) start=\(String(format: "%.6f", segment.startTime)) "
                     + "end=\(String(format: "%.6f", segment.endTime))")

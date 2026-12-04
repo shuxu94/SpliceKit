@@ -129,6 +129,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 - (BOOL)isVisible;
 
 // Transcription
+- (void)prewarmDefaultWhisperModel;
 - (void)transcribeTimeline;
 - (NSDictionary *)renderTimelineAudioMixForDiagnostics;
 - (BOOL)setTranscriptionEngine:(NSString *)engineID;

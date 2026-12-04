@@ -882,6 +882,8 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
 @property (nonatomic, copy) NSString *lastHealedSequenceKey;
 @property (nonatomic, strong) id automaticRestoreObserver;
 @property (nonatomic) NSUInteger automaticRestoreGeneration;
+@property (nonatomic, strong) NSNumber *deferredRepairGeneration;
+@property (nonatomic) CFTimeInterval lastUnsafeRepairTime;
 - (double)captionFrameDurationSeconds;
 - (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
                                                                  context:(NSString *)context;
@@ -3687,6 +3689,14 @@ static NSObject *sWhisperServeProgressSync = nil;
 static NSUInteger sWhisperServeGeneration = 0;
 static NSTimeInterval sWhisperServeLastProgressAt = 0;
 
+static void SpliceKitWhisperServe_initialize(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sWhisperServeLock = [[NSLock alloc] init];
+        sWhisperServeProgressSync = [NSObject new];
+    });
+}
+
 static int SpliceKitWhisperServe_exitStatus(void) {
     NSTask *task = sWhisperServeTask;
     if (!task || task.isRunning) return -1;
@@ -3895,12 +3905,45 @@ static BOOL SpliceKitWhisperServe_ensureRunning(NSString *binaryPath, NSString *
     return YES;
 }
 
+- (void)prewarmDefaultWhisperModel {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                NSString *binaryPath = [self whisperTranscriberPath];
+                if (!binaryPath || ![[NSFileManager defaultManager] isExecutableFileAtPath:binaryPath]) {
+                    SpliceKit_log(@"[Captions] Startup Whisper warmup skipped: helper not installed or executable");
+                    return;
+                }
+                SpliceKitWhisperServe_initialize();
+                // If a transcription already started, let it own the helper.
+                // Do not queue a Turbo warmup that could replace its model later.
+                if (![sWhisperServeLock tryLock]) return;
+                @try {
+                    SpliceKit_log(@"[Captions] Preparing default Whisper large-v3-turbo model in the background at startup");
+                    NSString *error = nil;
+                    if (!SpliceKitWhisperServe_ensureRunning(binaryPath, @"large-v3-turbo",
+                                                            @"Whisper large-v3-turbo", &error)) {
+                        // Keep startup failure out of panel state; transcription
+                        // will retry normally when the user requests it.
+                        SpliceKit_log(@"[Captions] Startup Whisper warmup failed: %@", error);
+                    }
+                } @catch (NSException *exception) {
+                    SpliceKit_log(@"[Captions] Startup Whisper warmup failed: %@", exception.reason);
+                    SpliceKitWhisperServe_teardown();
+                } @finally {
+                    [sWhisperServeLock unlock];
+                }
+            }
+        });
+    });
+}
+
 // Run one request against the warm helper. Returns the stdout JSON line, or nil.
 static NSData *SpliceKitWhisperServe_request(NSString *binaryPath, NSString *modelArg, NSString *engineLabel,
                                              NSString *manifestPath, void (^progress)(double, NSString *),
                                              NSString **errorOut) {
-    if (!sWhisperServeLock) sWhisperServeLock = [[NSLock alloc] init];
-    if (!sWhisperServeProgressSync) sWhisperServeProgressSync = [NSObject new];
+    SpliceKitWhisperServe_initialize();
     [sWhisperServeLock lock];
     NSData *result = nil;
     @try {
@@ -6324,7 +6367,11 @@ static BOOL SpliceKitCaption_setGeneratorAttributedTextWithOptions(id generator,
             }
             BOOL textApplied = (readBackText.length > 0 &&
                                 [readBackText isEqualToString:attrToApply.string]);
-            if (!textApplied && [effect respondsToSelector:NSSelectorFromString(@"setTextString:forField:")]) {
+            // Automatic repair must return to its outer restore scheduler if
+            // Motion is not ready. Pumping here admits skimming/inspector
+            // updates and other restore timers while text is being replaced.
+            if (!textApplied && notifyChange &&
+                [effect respondsToSelector:NSSelectorFromString(@"setTextString:forField:")]) {
                 // Newly pasted Motion titles can report a valid effect and
                 // accept setText:forField:, while their text channel is still
                 // lazy and remains the built-in "Title" placeholder. Prime
@@ -6472,6 +6519,36 @@ static BOOL SpliceKitCaption_setGeneratorAttributedText(id generator,
 
 static BOOL SpliceKitCaption_setGeneratorAttributedTextForPersistedRepair(id generator,
                                                                           NSAttributedString *attr) {
+    // Window activation can schedule repair long after launch. Never invalidate
+    // a healthy Motion text field just because a restore timer fired: the text
+    // inspector may still hold its style-preview state while the user skims.
+    SEL effectSel = NSSelectorFromString(@"effect");
+    if (![generator respondsToSelector:effectSel] || !attr.length) return NO;
+    id effect = ((id (*)(id, SEL))objc_msgSend)(generator, effectSel);
+    NSAttributedString *current = SpliceKitCaption_effectFieldAttributedTextTemplate(effect);
+    if ([current.string isEqualToString:attr.string]) {
+        // Compare the requested attributes per run, ignoring Motion's private
+        // metadata. Text equality alone would miss lost fonts or highlights.
+        __block BOOL matches = YES;
+        [attr enumerateAttributesInRange:NSMakeRange(0, attr.length)
+                                options:0
+                             usingBlock:^(NSDictionary *desired, NSRange range, BOOL *stop) {
+            [current enumerateAttributesInRange:range options:0
+                                    usingBlock:^(NSDictionary *actual, NSRange currentRange, BOOL *innerStop) {
+                (void)currentRange;
+                for (id key in desired) {
+                    if (![desired[key] isEqual:actual[key]]) {
+                        matches = NO;
+                        *innerStop = YES;
+                        *stop = YES;
+                        break;
+                    }
+                }
+            }];
+        }];
+        if (matches) return YES;
+    }
+
     // Relaunch repair must commit the effect-level text field state or the viewer
     // can continue rendering the template placeholder even when read-back looks correct.
     // Keep the low-level channel fallback and inspector refresh notifications disabled here
@@ -9888,6 +9965,81 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     self.suppressPersistenceWrites = NO;
 }
 
+// Inspect the installed module graph without loading views or changing selection.
+// Motion's inspector retains style-preview objects even between time updates;
+// an idle playhead alone does not make replacing their text channels safe.
+static BOOL SpliceKitCaption_moduleTreeHasBoundMotionInspector(id timeline) {
+    Class inspectorClass = NSClassFromString(@"FFMotionInspector");
+    if (!inspectorClass) return NO;
+
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    id root = timeline;
+    SEL parentSel = NSSelectorFromString(@"supermodule");
+    while (root && ![visited containsObject:root]) {
+        [visited addObject:root];
+        id parent = [root respondsToSelector:parentSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(root, parentSel) : nil;
+        if (!parent) break;
+        if ([visited containsObject:parent]) return YES;
+        root = parent;
+    }
+
+    [visited removeAllObjects];
+    NSMutableArray *pending = [NSMutableArray array];
+    if (root) [pending addObject:root];
+    while (pending.count > 0) {
+        id module = pending.lastObject;
+        [pending removeLastObject];
+        if ([visited containsObject:module]) continue;
+        [visited addObject:module];
+        if ([module isKindOfClass:inspectorClass]) {
+            SEL effectSel = NSSelectorFromString(@"motionEffect");
+            if ([module respondsToSelector:effectSel] &&
+                ((id (*)(id, SEL))objc_msgSend)(module, effectSel)) return YES;
+            SEL effectsSel = NSSelectorFromString(@"motionEffects");
+            id effects = [module respondsToSelector:effectsSel]
+                ? ((id (*)(id, SEL))objc_msgSend)(module, effectsSel) : nil;
+            if ([effects respondsToSelector:@selector(count)] && [effects count] > 0) return YES;
+        }
+        SEL childrenSel = NSSelectorFromString(@"submodules");
+        id children = [module respondsToSelector:childrenSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(module, childrenSel) : nil;
+        if ([children isKindOfClass:[NSArray class]]) [pending addObjectsFromArray:children];
+        else if ([children isKindOfClass:[NSSet class]]) [pending addObjectsFromArray:[children allObjects]];
+    }
+    return NO;
+}
+
+static BOOL SpliceKitCaption_repairInteractionUnsafe(id timeline) {
+    if (!timeline) return YES;
+    @try {
+        if (SpliceKit_timelineIsSkimming(timeline)) return YES;
+        SEL playingSel = NSSelectorFromString(@"isPlaying");
+        if ([timeline respondsToSelector:playingSel] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(timeline, playingSel)) return YES;
+        return SpliceKitCaption_moduleTreeHasBoundMotionInspector(timeline);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[Captions] Deferring repair: interaction state unavailable: %@", exception.reason);
+        return YES;
+    }
+}
+
+- (void)scheduleDeferredCaptionRepair {
+    NSNumber *generation = @(self.automaticRestoreGeneration);
+    if ([self.deferredRepairGeneration isEqual:generation]) return;
+    self.deferredRepairGeneration = generation;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || ![strongSelf.deferredRepairGeneration isEqual:generation]) return;
+        strongSelf.deferredRepairGeneration = nil;
+        if (strongSelf.automaticRestoreGeneration != generation.unsignedIntegerValue) return;
+        // Resolve the current sequence again; never retain an old project's titles.
+        [strongSelf repairPersistedCaptionsOnCurrentSequenceIfNeeded];
+    });
+}
+
 - (void)repairPersistedCaptionsOnCurrentSequenceIfNeeded {
     if (![NSThread isMainThread]) {
         SpliceKit_executeOnMainThread(^{
@@ -9936,13 +10088,30 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         }
     }
 
+    if (self.generationInFlight || self.transcriptionInFlight) {
+        [self scheduleDeferredCaptionRepair];
+        return;
+    }
+    if (SpliceKitCaption_repairInteractionUnsafe(SpliceKit_getActiveTimelineModule())) {
+        if (self.lastUnsafeRepairTime == 0) {
+            SpliceKit_log(@"[Captions] Persisted caption repair deferred until playback/skimming stops and the Motion inspector releases its effects");
+        }
+        self.lastUnsafeRepairTime = CACurrentMediaTime();
+        [self scheduleDeferredCaptionRepair];
+        return;
+    }
+    if (self.lastUnsafeRepairTime > 0 && CACurrentMediaTime() - self.lastUnsafeRepairTime < 0.5) {
+        [self scheduleDeferredCaptionRepair];
+        return;
+    }
+    self.lastUnsafeRepairTime = 0;
+
     SpliceKitCaptionStyle *generatedStyle = [SpliceKitCaptionStyle fromDictionary:styleDict];
     CGFloat yOffset = [self yOffsetForStyle:generatedStyle];
     // Center must also clear legacy transforms left on persisted titles.
     BOOL needsPosition = YES;
 
     __block NSUInteger textRestoredCount = 0;
-    __block NSUInteger plainFallbackCount = 0;
     __block NSUInteger styledAppliedCount = 0;
     __block NSUInteger styledExpectedCount = 0;
     __block NSUInteger titleCount = 0;
@@ -9998,11 +10167,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                         styledAppliedCount++;
                         textRestoredCount++;
                         didRestoreTextForTitle = YES;
-                    } else if (SpliceKitCaption_setGeneratorTextFields(title, @[text], NO)) {
-                        textRestoredCount++;
-                        plainFallbackCount++;
-                        didRestoreTextForTitle = YES;
                     }
+                    // Leave a failed styled repair for the next scheduled pass.
+                    // A plain-string fallback would mutate the field again and
+                    // could mark the sequence healed with its styling lost.
                 }
             } @catch (NSException *e) {
                 SpliceKit_log(@"[Captions] Failed to repair persisted title text: %@", e.reason);
@@ -10021,12 +10189,11 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     }
 
     if (textRestoredCount > 0) {
-        SpliceKit_log(@"[Captions] Restored text for %lu/%lu persisted caption titles (styled=%lu/%lu plainFallback=%lu)%@",
+        SpliceKit_log(@"[Captions] Verified/repaired text for %lu/%lu persisted caption titles (styled=%lu/%lu)%@",
                       (unsigned long)textRestoredCount,
                       (unsigned long)titleCount,
                       (unsigned long)styledAppliedCount,
                       (unsigned long)styledExpectedCount,
-                      (unsigned long)plainFallbackCount,
                       panelVisible ? @" while panel was visible" : @" during relaunch");
     }
 

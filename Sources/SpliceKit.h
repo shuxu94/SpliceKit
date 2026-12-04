@@ -128,6 +128,8 @@ BOOL SpliceKit_asyncFdWantsEvent(int fd, NSString *eventType);
 // Called once from the app-launch notification handler.
 void SpliceKit_startControlServer(void);
 id SpliceKit_getActiveTimelineModule(void);
+// Main-thread query; includes the FFPlayer skim latch and a short settling period.
+BOOL SpliceKit_timelineIsSkimming(id timeline);
 
 // Push a JSON-RPC notification to every connected client.
 // Used for things like playhead-moved events.

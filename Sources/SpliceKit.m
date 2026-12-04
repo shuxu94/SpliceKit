@@ -3401,6 +3401,12 @@ static void SpliceKit_appDidLaunch(void) {
         if (captionPanel && [captionPanel respondsToSelector:enableAutoRestoreSel]) {
             ((void (*)(id, SEL))objc_msgSend)(captionPanel, enableAutoRestoreSel);
         }
+        // Prepare the default caption model off the main thread at launch,
+        // keeping its serve helper alive for subsequent transcription requests.
+        SEL prewarmSel = NSSelectorFromString(@"prewarmDefaultWhisperModel");
+        if (captionPanel && [captionPanel respondsToSelector:prewarmSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(captionPanel, prewarmSel);
+        }
     }
 
     // Install FCPXML direct paste support (converts FCPXML on pasteboard

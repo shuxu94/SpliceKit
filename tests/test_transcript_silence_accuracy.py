@@ -175,8 +175,10 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
             "static NSArray<NSDictionary *> *SpliceKitTranscript_mergeTimeRanges(",
             "static NSArray<NSDictionary *> *SpliceKitTranscript_intersectTimeRanges(",
             "static NSArray<NSDictionary *> *SpliceKitTranscript_complementTimeRanges(",
+            "static double SpliceKitTranscript_vadCoverageDuration(",
             "static NSDictionary *SpliceKitTranscript_planSilenceEvidence(",
             "static NSArray<NSDictionary *> *SpliceKitTranscript_deepQuietEvidence(",
+            "static NSArray<NSDictionary *> *SpliceKitTranscript_resolveDeepQuiet(",
             "static NSArray<NSDictionary *> *SpliceKitTranscript_combineSilencePlacements(",
             "static NSDictionary *SpliceKitTranscript_mapSilenceCut(",
         ))
@@ -185,6 +187,81 @@ class TranscriptSilenceAccuracyTests(unittest.TestCase):
 %s
 int main(void) {
  @autoreleasepool {
+  // DJI MOV regression: video ends 16 ms after decoded audio. Keep the
+  // usable silence plan, but never infer silence in the missing audio tail.
+  double covered=SpliceKitTranscript_vadCoverageDuration(202.92,202.9360666667);
+  if (covered != 202.92) return 60;
+  if (SpliceKitTranscript_vadCoverageDuration(202.88,202.9360666667) != 0.0) return 61;
+  if (SpliceKitTranscript_vadCoverageDuration(3599,3600) != 0.0) return 62;
+  if (SpliceKitTranscript_vadCoverageDuration(0,202.9360666667) != 0.0) return 63;
+  if (SpliceKitTranscript_vadCoverageDuration(NAN,202.9360666667) != 0.0) return 64;
+  if (SpliceKitTranscript_vadCoverageDuration(203,202.9360666667) != 202.9360666667) return 65;
+  NSArray *coverageRange=@[@{@"start":@0,@"end":@(covered)}];
+  NSArray *tailQuiet=SpliceKitTranscript_intersectTimeRanges(
+    @[@{@"start":@201,@"end":@202.9360666667}],coverageRange);
+  NSDictionary *tailPlan=SpliceKitTranscript_planSilenceEvidence(tailQuiet,@[],covered,.05);
+  if ([tailPlan[@"confirmed"] count] != 1 || [tailPlan[@"confirmed"][0][@"end"] doubleValue] != covered) return 66;
+  NSArray *tailDeep=SpliceKitTranscript_intersectTimeRanges(
+    @[@{@"start":@201,@"end":@202.9360666667}],coverageRange);
+  NSArray *tailRecovered=SpliceKitTranscript_deepQuietEvidence(tailQuiet,tailDeep,.2);
+  if ([tailRecovered count] != 1 || [tailRecovered[0][@"end"] doubleValue] != covered) return 67;
+  // Pauses reported at 00:05:01 / 00:10:13 after the first ripple pass.
+  // Broad Silero segments span both pauses, but room-tone corroboration at
+  // -46 dB recovers them while the strong speech frame before the second
+  // pause still constrains its start.
+  NSArray *missed=@[@{@"start":@7.088687,@"end":@8.023438},@{@"start":@12.458812,@"end":@12.953708}];
+  NSArray *roomTone=@[@{@"start":@7.204187,@"end":@7.978813},@{@"start":@12.547062,@"end":@12.952750}];
+  NSArray *clearVoice=@[@{@"start":@6.656,@"end":@7.168},@{@"start":@12.288,@"end":@12.544}];
+  NSArray *roomConfirmed=SpliceKitTranscript_resolveDeepQuiet(missed,roomTone,clearVoice,203,.2);
+  if ([roomConfirmed count] != 2) return 68;
+  if ([roomConfirmed[1][@"start"] doubleValue] != 12.544) return 69;
+  if (!SpliceKitTranscript_mapSilenceCut(roomConfirmed[0],3.9039,13.6136,1.768433333,.2,.12,.05)) return 70;
+  if (!SpliceKitTranscript_mapSilenceCut(roomConfirmed[1],3.9039,13.6136,1.768433333,.2,.12,.05)) return 71;
+  // Even very quiet corroboration cannot authorize removing strong speech.
+  if ([SpliceKitTranscript_intersectTimeRanges(roomConfirmed,
+       SpliceKitTranscript_complementTimeRanges(missed,0,203)) count] != 0) return 72;
+  // REA regression: coarse strong VAD frames overlap measured silence at
+  // word edges. A 1.85 ms spike also splits the pause at 00:09:02.
+  NSArray *reaQuiet=SpliceKitTranscript_mergeTimeRanges(@[
+    @{@"start":@3.770604,@"end":@5.609854},
+    @{@"start":@14.991208,@"end":@16.839833},
+    @{@"start":@16.841687,@"end":@16.935750},
+    @{@"start":@26.613542,@"end":@27.506542}],.005);
+  NSArray *reaDeep=SpliceKitTranscript_mergeTimeRanges(@[
+    @{@"start":@3.912896,@"end":@5.605833},
+    @{@"start":@14.996229,@"end":@15.010583},
+    @{@"start":@15.027771,@"end":@15.079250},
+    @{@"start":@15.079625,@"end":@15.220250},
+    @{@"start":@15.220313,@"end":@16.837729},
+    @{@"start":@16.843708,@"end":@16.935417},
+    @{@"start":@26.617021,@"end":@27.502146}],.005);
+  NSArray *reaCore=@[@{@"start":@5.376,@"end":@5.888},
+    @{@"start":@14.592,@"end":@15.36},
+    @{@"start":@16.896,@"end":@17.408},
+    @{@"start":@26.368,@"end":@26.88},
+    @{@"start":@27.136,@"end":@27.392}];
+  NSArray *reaRecovered=SpliceKitTranscript_resolveDeepQuiet(reaQuiet,reaDeep,reaCore,395,.2);
+  double files[]={5.2481333333,9.3188666667,16.6929,22.8991};
+  double lengths[]={1.0343666667,6.1728333333,5.9726333333,8.7420666667};
+  double offsets[]={1.8685333333,2.9029,9.0757333333,15.0483666667};
+  double examples[]={1.8685333333,8.7087,9.0757333333,18.9189};
+  for (int i=0;i<4;i++) {
+    BOOL found=NO;
+    for (NSDictionary *range in reaRecovered) {
+      NSDictionary *mapped=SpliceKitTranscript_mapSilenceCut(range,files[i],files[i]+lengths[i],offsets[i],.2,.12,0);
+      if (!mapped) continue;
+      double frame=1001.0/30000.0;
+      double start=ceil([mapped[@"start"] doubleValue]/frame-1e-9)*frame;
+      double end=floor([mapped[@"end"] doubleValue]/frame+1e-9)*frame;
+      if (end-start>=frame-1e-6 && start<examples[i]+.3 && end>examples[i]-.1) found=YES;
+    }
+    if (!found) return 80+i;
+  }
+  // A strong speech frame with only a brief quiet patch stays protected.
+  NSArray *word=@[@{@"start":@10,@"end":@10.256}];
+  if ([SpliceKitTranscript_resolveDeepQuiet(word,@[@{@"start":@10,@"end":@10.14}],word,20,.2) count] != 0) return 84;
+  // A real 30 ms sound must not be bridged as a millisecond transient.
+  if ([SpliceKitTranscript_mergeTimeRanges(@[@{@"start":@0,@"end":@.3},@{@"start":@.33,@"end":@.6}],.005) count] != 2) return 85;
   NSArray *q=@[@{@"start":@0,@"end":@1},@{@"start":@3,@"end":@4}];
   NSArray *s=@[@{@"start":@1,@"end":@2}];
   NSDictionary *p=SpliceKitTranscript_planSilenceEvidence(q,s,4,.05);
@@ -248,6 +325,30 @@ int main(void) {
             self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
             run = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_voice_core_preserves_strong_frames_and_decoded_endpoint(self):
+        helper = source(REPO_ROOT / "tools/parakeet-transcriber/VADSources/main.swift")
+        body = method_body(helper, "func clearSpeechRanges(")
+        program = """import Foundation
+func clearSpeechRanges(probabilities: [Float], sampleCount: Int, sampleRate: Int,
+                       chunkSize: Int, threshold: Float) -> [(start: Double, end: Double)] {
+%s
+}
+let ranges = clearSpeechRanges(probabilities: [1, 0.348145, 0.138672, 0.096191, 0.417480, 0.990723],
+                              sampleCount: 22000, sampleRate: 16000, chunkSize: 4096, threshold: 0.2)
+precondition(ranges.count == 2)
+precondition(ranges[0].start == 0 && ranges[0].end == 0.256)
+precondition(ranges[1].start == 1.28 && ranges[1].end == 1.375)
+precondition(clearSpeechRanges(probabilities: [0.9], sampleCount: 4096, sampleRate: 16000,
+                              chunkSize: 4096, threshold: 0.95).isEmpty)
+""" % body
+        with tempfile.TemporaryDirectory(prefix="splicekit-vad-core-") as td:
+            src, exe = Path(td) / "main.swift", Path(td) / "core"
+            src.write_text(program)
+            result = subprocess.run(["swiftc", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_synced_clip_offset_combines_parent_trim_and_sync_offset(self):
         offset = method_body(self.panel, "- (double)fileRelativeStartForClipInfo:(NSDictionary *)clipInfo")

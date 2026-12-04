@@ -15990,6 +15990,17 @@ static IMP sOrigFFPlayerBeginSkimming = NULL;
 static IMP sOrigFFPlayerEndSkimming = NULL;
 static IMP sOrigTimelineHandlerDidUpdateSkimming = NULL;
 
+BOOL SpliceKit_timelineIsSkimming(id timeline) {
+    SEL skimmingSel = NSSelectorFromString(@"isToolSkimming");
+    if ([timeline respondsToSelector:skimmingSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(timeline, skimmingSel)) return YES;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    return sMixerSkimmingLatched ||
+        (sMixerLastSkimUpdateTime > 0 && now - sMixerLastSkimUpdateTime < 0.5) ||
+        (sMixerLastSkimEndTime > 0 && now - sMixerLastSkimEndTime < 0.5);
+}
+
 static void SpliceKit_readVolume(id clip, id effectStack, NSMutableDictionary *out) {
     if (!clip && !effectStack) return;
 
