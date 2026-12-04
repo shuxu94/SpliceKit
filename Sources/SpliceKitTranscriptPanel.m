@@ -696,6 +696,12 @@ static SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSD
 - (NSUInteger)wordIndexAtCharIndex:(NSUInteger)charIdx;
 - (NSRange)selectedWordRange;
 - (void)focusSearchField;
+- (void)updateSelectionUI;
+- (void)prevResultClicked:(id)sender;
+- (void)nextResultClicked:(id)sender;
+- (void)clearSearch;
+- (void)performTransportAction:(NSString *)selectorName;
+
 @end
 
 static NSPasteboardType const SpliceKitTranscriptWordDragType = @"com.splicekit.transcript.words";
@@ -721,6 +727,7 @@ static NSString *const FCPAttrSegmentEndIndex = @"FCPSegmentEndIndex";
 @property (nonatomic, weak) SpliceKitTranscriptPanel *transcriptPanel;
 @property (nonatomic) BOOL isDragging;
 @property (nonatomic) NSPoint dragOrigin;
+@property (nonatomic) BOOL dragArmed;
 @end
 
 @implementation SpliceKitTranscriptTextView
@@ -737,52 +744,40 @@ static NSString *const FCPAttrSegmentEndIndex = @"FCPSegmentEndIndex";
 - (void)mouseDown:(NSEvent *)event {
     self.dragOrigin = [self convertPoint:event.locationInWindow fromView:nil];
     self.isDragging = NO;
-
-    // If clicking inside an existing selection, prepare for potential drag
-    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    NSUInteger charIdx = [self characterIndexForInsertionAtPoint:point];
-    NSRange sel = self.selectedRange;
-    if (sel.length > 0 && charIdx >= sel.location && charIdx < NSMaxRange(sel)) {
-        return;
-    }
-
-    // Normal click — let NSTextView handle selection, then jump playhead
+    NSUInteger charIdx = [self characterIndexForInsertionAtPoint:self.dragOrigin];
+    NSRange selection = self.selectedRange;
+    self.dragArmed = event.clickCount == 1 && !(event.modifierFlags & NSEventModifierFlagShift) &&
+        selection.length > 0 && NSLocationInRange(charIdx, selection);
+    if (self.dragArmed) return;
+    // NSTextView owns ordinary selection drags and Shift-click extension.
     [super mouseDown:event];
-    charIdx = [self characterIndexForInsertionAtPoint:point];
-    [self.transcriptPanel handleClickAtCharIndex:charIdx];
+    if (self.selectedRange.length == 0) [self.transcriptPanel handleClickAtCharIndex:charIdx];
+    [self.transcriptPanel updateSelectionUI];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    CGFloat dx = point.x - self.dragOrigin.x;
-    CGFloat dy = point.y - self.dragOrigin.y;
-
-    // Check drag threshold (5px)
-    if (!self.isDragging && (dx*dx + dy*dy) > 25) {
-        NSRange sel = self.selectedRange;
-        if (sel.length > 0) {
-            self.isDragging = YES;
-            [self startDragFromSelection:event];
-            return;
-        }
-    }
-
-    if (!self.isDragging) {
+    CGFloat dx = point.x - self.dragOrigin.x, dy = point.y - self.dragOrigin.y;
+    if (self.dragArmed && !self.isDragging && dx*dx + dy*dy > 25 &&
+        [self.transcriptPanel selectedWordRange].length > 0) {
+        self.isDragging = YES;
+        [self startDragFromSelection:event];
+    } else if (!self.dragArmed) {
         [super mouseDragged:event];
     }
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if (!self.isDragging) {
-        NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-        NSUInteger charIdx = [self characterIndexForInsertionAtPoint:point];
-        NSRange sel = self.selectedRange;
-        if (sel.length > 0 && charIdx >= sel.location && charIdx < NSMaxRange(sel)) {
-            [self.transcriptPanel handleClickAtCharIndex:charIdx];
-        }
+    if (self.dragArmed && !self.isDragging) {
+        NSUInteger charIdx = [self characterIndexForInsertionAtPoint:
+            [self convertPoint:event.locationInWindow fromView:nil]];
+        [self setSelectedRange:NSMakeRange(charIdx, 0)];
+        [self.transcriptPanel handleClickAtCharIndex:charIdx];
     }
+    self.dragArmed = NO;
     self.isDragging = NO;
     [super mouseUp:event];
+    [self.transcriptPanel updateSelectionUI];
 }
 
 - (void)startDragFromSelection:(NSEvent *)event {
@@ -877,48 +872,29 @@ static NSString *const FCPAttrSegmentEndIndex = @"FCPSegmentEndIndex";
     return YES;
 }
 
-- (void)keyDown:(NSEvent *)event {
-    // Backspace / forward-delete → word deletion
-    if (event.keyCode == 51 || event.keyCode == 117) {
-        [self.transcriptPanel handleDeleteKeyInTextView];
-        return;
-    }
-
-    // Spacebar and transport keys (J/K/L) → forward to FCP via responder chain
-    NSString *chars = event.charactersIgnoringModifiers;
-    if ([chars isEqualToString:@" "] ||
-        [chars isEqualToString:@"j"] || [chars isEqualToString:@"k"] || [chars isEqualToString:@"l"]) {
-        if ([chars isEqualToString:@" "]) {
-            [[NSApp mainWindow] makeKeyWindow];
-            ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-                [NSApp class] == nil ? nil : NSApp,
-                @selector(sendAction:to:from:),
-                NSSelectorFromString(@"playPause:"), nil, nil);
-        } else {
-            [[NSApp mainWindow] makeKeyWindow];
-            [NSApp sendEvent:event];
-        }
-        return;
-    }
-
-    // Arrow keys → let NSTextView handle for cursor/selection
-    if (event.keyCode >= 123 && event.keyCode <= 126) {
-        [super keyDown:event];
-        return;
-    }
-
-    // Cmd+A (select all), Cmd+Z (undo), Cmd+F (find) → pass through
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.modifierFlags & NSEventModifierFlagCommand) {
-        // Cmd+F → focus search field
-        if ([chars isEqualToString:@"f"]) {
-            [self.transcriptPanel focusSearchField];
-            return;
+        NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+        if ([chars isEqualToString:@"f"]) { [self.transcriptPanel focusSearchField]; return YES; }
+        if ([chars isEqualToString:@"g"]) {
+            if (event.modifierFlags & NSEventModifierFlagShift) [self.transcriptPanel prevResultClicked:nil];
+            else [self.transcriptPanel nextResultClicked:nil];
+            return YES;
         }
-        [super keyDown:event];
-        return;
     }
+    return [super performKeyEquivalent:event];
+}
 
-    // Block all other typing
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+    if (event.modifierFlags & NSEventModifierFlagCommand) { [super keyDown:event]; return; }
+    if (event.keyCode == 51 || event.keyCode == 117) { [self.transcriptPanel handleDeleteKeyInTextView]; return; }
+    if (event.keyCode == 53) { [self.transcriptPanel clearSearch]; return; }
+    if (!(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption))) {
+        NSDictionary *transport = @{@" ": @"playPause:", @"j": @"playReverse:", @"k": @"stopPlaying:", @"l": @"playRate1X:"};
+        if (transport[chars]) { [self.transcriptPanel performTransportAction:transport[chars]]; return; }
+    }
+    if (event.keyCode >= 123 && event.keyCode <= 126) { [super keyDown:event]; return; }
     NSBeep();
 }
 
@@ -944,6 +920,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSButton *refreshButton;
+@property (nonatomic, strong) NSTextField *summaryLabel;
+@property (nonatomic, strong) NSTextField *selectionLabel;
+@property (nonatomic, strong) NSButton *seekSelectionButton;
+@property (nonatomic, strong) NSButton *removeSelectionButton;
+@property (nonatomic, strong) NSButton *followPlayheadButton;
+@property (atomic) BOOL wordEditRunning;
+
 @property (nonatomic, strong) NSTimer *playheadTimer;
 
 // Search & Filter UI
@@ -1071,235 +1054,122 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (void)setupPanelIfNeeded {
     if (self.panel) return;
-
-    SpliceKit_log(@"[Transcript] Setting up panel UI");
-
-    // Create floating panel — wider for segment layout
-    NSRect frame = NSMakeRect(100, 150, 620, 700);
-    NSUInteger styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                           NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow;
-
-    self.panel = [[NSPanel alloc] initWithContentRect:frame
-                                            styleMask:styleMask
-                                              backing:NSBackingStoreBuffered
-                                                defer:NO];
+    self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(100, 150, 760, 760)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
     self.panel.title = @"Transcript Editor";
     self.panel.floatingPanel = YES;
     self.panel.becomesKeyOnlyIfNeeded = NO;
     self.panel.hidesOnDeactivate = NO;
     self.panel.level = NSFloatingWindowLevel;
-    self.panel.minSize = NSMakeSize(620, 350);
+    self.panel.contentMinSize = NSMakeSize(680, 480);
     self.panel.delegate = self;
     self.panel.releasedWhenClosed = NO;
-
-    // Dark appearance to match FCP
     self.panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    [self.panel setFrameAutosaveName:@"SpliceKitTranscriptEditor"];
 
-    NSView *content = self.panel.contentView;
-    content.wantsLayer = YES;
+    NSTextField *(^label)(NSString *, CGFloat, NSFontWeight) = ^(NSString *text, CGFloat size, NSFontWeight weight) {
+        NSTextField *view = [NSTextField labelWithString:text];
+        view.font = [NSFont systemFontOfSize:size weight:weight];
+        return view;
+    };
+    NSButton *(^button)(NSString *, SEL) = ^(NSString *title, SEL action) {
+        NSButton *view = [NSButton buttonWithTitle:title target:self action:action];
+        view.bezelStyle = NSBezelStyleRounded;
+        view.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [view setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [view setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        return view;
+    };
+    NSView *(^spacer)(void) = ^{ NSView *view = [NSView new]; return view; };
+    NSStackView *(^row)(NSArray *) = ^(NSArray *views) {
+        NSStackView *stack = [NSStackView stackViewWithViews:views];
+        stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        stack.alignment = NSLayoutAttributeCenterY;
+        stack.spacing = 8;
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        return stack;
+    };
 
-    // ──── Row 1: Search + Filter + Transcribe ────
-    NSView *row1 = [[NSView alloc] init];
-    row1.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:row1];
+    self.enginePopup = [[NSPopUpButton alloc] init];
+    [self.enginePopup addItemsWithTitles:@[@"FCP Native", @"Apple Speech", @"Parakeet v3", @"Parakeet v2"]];
+    [self.enginePopup selectItemAtIndex:self.engine == SpliceKitTranscriptEngineParakeet
+        ? ([self.parakeetModelVersion isEqualToString:@"v2"] ? 3 : 2) : self.engine];
+    self.enginePopup.target = self;
+    self.enginePopup.action = @selector(engineChanged:);
+    self.enginePopup.toolTip = @"Speech recognition engine";
+    self.speakerDetectionCheckbox = [NSButton checkboxWithTitle:@"Speakers" target:self action:@selector(speakerDetectionToggled:)];
+    self.refreshButton = button(@"Transcribe", @selector(refreshClicked:));
+    self.refreshButton.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:nil];
+    self.refreshButton.imagePosition = NSImageLeading;
+    [self updateSpeakerCheckboxState];
+    NSStackView *header = row(@[label(@"Transcript", 21, NSFontWeightSemibold), spacer(), self.enginePopup,
+                               self.speakerDetectionCheckbox, self.refreshButton]);
+    self.summaryLabel = label(@"Turn spoken words into a precise edit.", 12, NSFontWeightRegular);
+    self.summaryLabel.textColor = NSColor.secondaryLabelColor;
+    self.followPlayheadButton = [NSButton checkboxWithTitle:@"Follow playhead" target:self action:@selector(followPlayheadChanged:)];
+    self.followPlayheadButton.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"SpliceKitTranscriptFollowPlayhead"] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.followPlayheadButton.toolTip = @"Keep the current word visible during playback. Selecting text temporarily pauses following.";
+    NSStackView *summary = row(@[self.summaryLabel, spacer(), self.followPlayheadButton]);
 
-    // Search field
     self.searchField = [[NSSearchField alloc] init];
-    self.searchField.translatesAutoresizingMaskIntoConstraints = NO;
-    self.searchField.placeholderString = @"Search transcript...";
+    self.searchField.placeholderString = @"Find a word or phrase";
     self.searchField.delegate = self;
     self.searchField.sendsSearchStringImmediately = YES;
     self.searchField.sendsWholeSearchString = NO;
-    [row1 addSubview:self.searchField];
-
-    // Filter popup
+    self.searchField.accessibilityLabel = @"Search transcript";
+    [self.searchField.widthAnchor constraintGreaterThanOrEqualToConstant:210].active = YES;
     self.filterPopup = [[NSPopUpButton alloc] init];
-    self.filterPopup.translatesAutoresizingMaskIntoConstraints = NO;
     [self.filterPopup addItemsWithTitles:@[@"All", @"Pauses", @"Low Confidence"]];
     self.filterPopup.target = self;
     self.filterPopup.action = @selector(filterChanged:);
-    [self.filterPopup setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row1 addSubview:self.filterPopup];
+    self.filterPopup.toolTip = @"Review pauses or words that may need checking";
+    self.resultCountLabel = label(@"", 11, NSFontWeightRegular);
+    self.resultCountLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.resultCountLabel.textColor = NSColor.secondaryLabelColor;
+    self.prevResultButton = button(@"", @selector(prevResultClicked:));
+    self.prevResultButton.image = [NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:@"Previous match"];
+    self.prevResultButton.toolTip = @"Previous match (Shift–Return or ⇧⌘G)";
+    self.nextResultButton = button(@"", @selector(nextResultClicked:));
+    self.nextResultButton.image = [NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:@"Next match"];
+    self.nextResultButton.toolTip = @"Next match (Return or ⌘G)";
+    self.deleteResultsButton = button(@"Remove matches", @selector(deleteResultsClicked:));
+    self.deleteResultsButton.toolTip = @"Remove all matching words from the timeline";
+    NSStackView *search = row(@[self.searchField, self.filterPopup, self.resultCountLabel,
+                               self.prevResultButton, self.nextResultButton, self.deleteResultsButton]);
 
-    // Engine selector
-    self.enginePopup = [[NSPopUpButton alloc] init];
-    self.enginePopup.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.enginePopup addItemsWithTitles:@[@"FCP Native", @"Apple Speech", @"Parakeet v3", @"Parakeet v2"]];
-    self.enginePopup.target = self;
-    self.enginePopup.action = @selector(engineChanged:);
-    self.enginePopup.font = [NSFont systemFontOfSize:11];
-    self.enginePopup.controlSize = NSControlSizeSmall;
-    [self.enginePopup setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self.enginePopup selectItemAtIndex:2]; // Default to Parakeet v3
-    [row1 addSubview:self.enginePopup];
-
-    // Speaker detection checkbox
-    self.speakerDetectionCheckbox = [NSButton checkboxWithTitle:@"Speakers"
-                                                        target:self
-                                                        action:@selector(speakerDetectionToggled:)];
-    self.speakerDetectionCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
-    self.speakerDetectionCheckbox.font = [NSFont systemFontOfSize:11];
-    self.speakerDetectionCheckbox.controlSize = NSControlSizeSmall;
-    [self.speakerDetectionCheckbox setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row1 addSubview:self.speakerDetectionCheckbox];
-    // Initial state: disabled when FCP Native is default engine
-    [self updateSpeakerCheckboxState];
-
-    // Transcribe button
-    self.refreshButton = [NSButton buttonWithTitle:@"Transcribe"
-                                            target:self
-                                            action:@selector(refreshClicked:)];
-    self.refreshButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.refreshButton.bezelStyle = NSBezelStyleRounded;
-    [self.refreshButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row1 addSubview:self.refreshButton];
-
-    // ──── Row 2: Silence controls; Row 3: status and search actions ────
-    NSView *row2 = [[NSView alloc] init];
-    row2.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:row2];
-
-    NSView *row3 = [[NSView alloc] init];
-    row3.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:row3];
-
-    // Delete results button
-    self.deleteResultsButton = [NSButton buttonWithTitle:@"Delete"
-                                                  target:self
-                                                  action:@selector(deleteResultsClicked:)];
-    self.deleteResultsButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.deleteResultsButton.bezelStyle = NSBezelStyleRounded;
-    self.deleteResultsButton.image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:@"Delete"];
-    self.deleteResultsButton.imagePosition = NSImageLeading;
-    self.deleteResultsButton.enabled = NO;
-    [self.deleteResultsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row3 addSubview:self.deleteResultsButton];
-
-    // Audio-first silence controls. Detection is independent of transcription:
-    // FFmpeg measures the actual source ranges used by the current timeline.
     self.silencePresetPopup = [[NSPopUpButton alloc] init];
-    self.silencePresetPopup.translatesAutoresizingMaskIntoConstraints = NO;
     [self.silencePresetPopup addItemsWithTitles:@[@"Conservative", @"Balanced", @"Aggressive"]];
     [self.silencePresetPopup selectItemWithTitle:@"Balanced"];
     self.silencePresetPopup.target = self;
     self.silencePresetPopup.action = @selector(silencePresetChanged:);
-    self.silencePresetPopup.controlSize = NSControlSizeSmall;
-    self.silencePresetPopup.toolTip = @"Clear-voice sensitivity and protected speech handles";
-    [self.silencePresetPopup setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.silencePresetPopup];
-
-    self.silenceSettingsButton = [NSButton buttonWithTitle:@"Silence Settings…"
-                                                     target:self action:@selector(showSilenceSettings:)];
-    self.silenceSettingsButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.silenceSettingsButton.bezelStyle = NSBezelStyleRounded;
-    self.silenceSettingsButton.controlSize = NSControlSizeSmall;
-    [row2 addSubview:self.silenceSettingsButton];
-
-    self.detectSilencesButton = [NSButton buttonWithTitle:@"Detect Silences"
-                                                    target:self
-                                                    action:@selector(detectSilencesClicked:)];
-    self.detectSilencesButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.detectSilencesButton.bezelStyle = NSBezelStyleRounded;
-    self.detectSilencesButton.toolTip = @"Keep Silero/FFmpeg-agreed voice with protected phoneme edges; no transcription required";
-    [self.detectSilencesButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.detectSilencesButton];
-
-    self.deleteSilencesButton = [NSButton buttonWithTitle:@"Remove Silences"
-                                                   target:self
-                                                   action:@selector(deleteSilencesClicked:)];
-    self.deleteSilencesButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.deleteSilencesButton.bezelStyle = NSBezelStyleRounded;
+    self.silencePresetPopup.toolTip = @"How much breathing room to keep around speech";
+    self.silenceSettingsButton = button(@"Settings…", @selector(showSilenceSettings:));
+    self.detectSilencesButton = button(@"Find pauses", @selector(detectSilencesClicked:));
+    self.detectSilencesButton.toolTip = @"Analyze timeline audio and review pauses before removing them";
+    self.deleteSilencesButton = button(@"Remove pauses", @selector(deleteSilencesClicked:));
     self.deleteSilencesButton.enabled = NO;
-    [self.deleteSilencesButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row2 addSubview:self.deleteSilencesButton];
+    NSStackView *silence = row(@[label(@"Silence removal", 12, NSFontWeightSemibold), self.silencePresetPopup,
+        self.silenceSettingsButton, spacer(), self.detectSilencesButton, self.deleteSilencesButton]);
 
-    // Keep every silence action at its readable intrinsic width. Status text
-    // gets its own row and is the only element allowed to truncate.
-    for (NSControl *control in @[self.silencePresetPopup, self.silenceSettingsButton,
-                                self.detectSilencesButton, self.deleteSilencesButton]) {
-        control.controlSize = NSControlSizeSmall;
-        control.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
-        [control setContentCompressionResistancePriority:NSLayoutPriorityRequired
-                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [control setContentHuggingPriority:NSLayoutPriorityRequired
-                           forOrientation:NSLayoutConstraintOrientationHorizontal];
-    }
-
-    // Status label + spinner
-    self.statusLabel = [NSTextField labelWithString:@"Ready"];
-    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.statusLabel.font = [NSFont systemFontOfSize:11];
-    self.statusLabel.textColor = [NSColor secondaryLabelColor];
-    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row3 addSubview:self.statusLabel];
-
-    self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
-    self.spinner.style = NSProgressIndicatorStyleSpinning;
-    self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    self.spinner.controlSize = NSControlSizeSmall;
-    self.spinner.hidden = YES;
-    [row3 addSubview:self.spinner];
-
-    // Result count
-    self.resultCountLabel = [NSTextField labelWithString:@""];
-    self.resultCountLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.resultCountLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
-    self.resultCountLabel.textColor = [NSColor secondaryLabelColor];
-    self.resultCountLabel.alignment = NSTextAlignmentRight;
-    [self.resultCountLabel setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [row3 addSubview:self.resultCountLabel];
-
-    // Prev/Next buttons
-    self.prevResultButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:@"Previous"]
-                                               target:self
-                                               action:@selector(prevResultClicked:)];
-    self.prevResultButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.prevResultButton.bezelStyle = NSBezelStyleRounded;
-    self.prevResultButton.bordered = NO;
-    self.prevResultButton.enabled = NO;
-    [row3 addSubview:self.prevResultButton];
-
-    self.nextResultButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:@"Next"]
-                                               target:self
-                                               action:@selector(nextResultClicked:)];
-    self.nextResultButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.nextResultButton.bezelStyle = NSBezelStyleRounded;
-    self.nextResultButton.bordered = NO;
-    self.nextResultButton.enabled = NO;
-    [row3 addSubview:self.nextResultButton];
-
-    // ──── Progress bar (hidden by default, shown during transcription) ────
-    self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    self.progressBar = [[NSProgressIndicator alloc] init];
     self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
     self.progressBar.style = NSProgressIndicatorStyleBar;
-    self.progressBar.controlSize = NSControlSizeSmall;
     self.progressBar.indeterminate = NO;
     self.progressBar.minValue = 0;
-    self.progressBar.maxValue = 1.0;
-    self.progressBar.doubleValue = 0;
+    self.progressBar.maxValue = 1;
     self.progressBar.hidden = YES;
-    [content addSubview:self.progressBar];
-
-    // ──── Scroll view with text view ────
-    // Create scroll view with a real initial frame so NSTextView can read contentSize.
-    // Auto Layout will override the frame later, but the initial size lets the text view
-    // configure its autoresizing geometry correctly.
-    self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 600, 500)];
+    self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 720, 500)];
     self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
     self.scrollView.hasVerticalScroller = YES;
     self.scrollView.hasHorizontalScroller = NO;
     self.scrollView.borderType = NSNoBorder;
-    self.scrollView.drawsBackground = YES;
-    self.scrollView.backgroundColor = [NSColor colorWithCalibratedWhite:0.15 alpha:1.0];
-    [content addSubview:self.scrollView];
-
-    // Text view — created using scrollView.contentSize so the initial frame matches
-    // the clip view. lineFragmentPadding provides left/right text padding within the
-    // text container; textContainerInset provides top/bottom only.
+    self.scrollView.backgroundColor = [NSColor colorWithCalibratedWhite:0.105 alpha:1];
+    self.scrollView.wantsLayer = YES;
+    self.scrollView.layer.cornerRadius = 10;
+    self.scrollView.layer.masksToBounds = YES;
     NSSize cs = self.scrollView.contentSize;
-    self.textView = [[SpliceKitTranscriptTextView alloc] initWithFrame:
-        NSMakeRect(0, 0, cs.width, cs.height)];
+    self.textView = [[SpliceKitTranscriptTextView alloc] initWithFrame:NSMakeRect(0, 0, cs.width, cs.height)];
     self.textView.transcriptPanel = self;
     self.textView.minSize = NSMakeSize(0, cs.height);
     self.textView.maxSize = NSMakeSize(FLT_MAX, FLT_MAX);
@@ -1308,113 +1178,67 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.textView.autoresizingMask = NSViewWidthSizable;
     self.textView.textContainer.containerSize = NSMakeSize(cs.width, FLT_MAX);
     self.textView.textContainer.widthTracksTextView = YES;
-    self.textView.textContainer.lineFragmentPadding = 16;
-    self.textView.font = [NSFont systemFontOfSize:15];
-    self.textView.textColor = [NSColor labelColor];
-    self.textView.backgroundColor = [NSColor colorWithCalibratedWhite:0.15 alpha:1.0];
-    self.textView.insertionPointColor = [NSColor whiteColor];
+    self.textView.textContainer.lineFragmentPadding = 24;
+    self.textView.textContainerInset = NSMakeSize(0, 22);
+    self.textView.font = [NSFont systemFontOfSize:16];
+    self.textView.textColor = NSColor.labelColor;
+    self.textView.backgroundColor = self.scrollView.backgroundColor;
+    self.textView.insertionPointColor = NSColor.controlAccentColor;
     self.textView.editable = YES;
     self.textView.selectable = YES;
     self.textView.richText = YES;
     self.textView.allowsUndo = NO;
     self.textView.delegate = self;
-    self.textView.textContainerInset = NSMakeSize(0, 12);
     self.scrollView.documentView = self.textView;
-
     [self.textView setupDragTypes];
 
-    // Instructions text
-    NSMutableAttributedString *instructions = [[NSMutableAttributedString alloc]
-        initWithString:@"Transcript Editor\n\nClick \"Transcribe\" to transcribe audio from your timeline clips.\n\nOnce transcribed:\n  \u2022 Click a word to jump the playhead\n  \u2022 Select words and press Delete to remove those segments\n  \u2022 Drag words to reorder clips\n  \u2022 Use Search to find text or filter Pauses\n  \u2022 Click \"Delete Silences\" to batch-remove pauses\n\nSilences are shown as [\u22ef] markers between words."
-        attributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:14],
-            NSForegroundColorAttributeName: [NSColor secondaryLabelColor]
-        }];
-    [self.textView.textStorage setAttributedString:instructions];
+    self.selectionLabel = label(@"Click to seek · Select to cut · Drag selected words to move", 12, NSFontWeightRegular);
+    self.selectionLabel.textColor = NSColor.secondaryLabelColor;
+    self.selectionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.selectionLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.seekSelectionButton = button(@"Go to selection", @selector(seekSelectionClicked:));
+    self.removeSelectionButton = button(@"Remove selection", @selector(removeSelectionClicked:));
+    self.removeSelectionButton.toolTip = @"Ripple-delete the selected words or confirmed pauses from the timeline (Delete)";
+    NSStackView *selection = row(@[self.selectionLabel, spacer(), self.seekSelectionButton, self.removeSelectionButton]);
+    self.statusLabel = label(@"Ready", 11, NSFontWeightRegular);
+    self.statusLabel.textColor = NSColor.secondaryLabelColor;
+    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.spinner = [[NSProgressIndicator alloc] init];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    self.spinner.hidden = YES;
+    [self.spinner.widthAnchor constraintEqualToConstant:16].active = YES;
+    [self.spinner.heightAnchor constraintEqualToConstant:16].active = YES;
+    NSStackView *status = row(@[self.spinner, self.statusLabel, spacer()]);
 
-    // ──── Auto Layout ────
-
-    // Row 1
+    NSView *content = self.panel.contentView;
+    NSArray *rows = @[header, summary, search, silence, self.progressBar, self.scrollView, selection, status];
+    for (NSView *view in rows) {
+        [content addSubview:view];
+        [view.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:20].active = YES;
+        [view.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20].active = YES;
+    }
     [NSLayoutConstraint activateConstraints:@[
-        [row1.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
-        [row1.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [row1.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [row1.heightAnchor constraintEqualToConstant:28],
-
-        [self.searchField.leadingAnchor constraintEqualToAnchor:row1.leadingAnchor],
-        [self.searchField.centerYAnchor constraintEqualToAnchor:row1.centerYAnchor],
-
-        [self.filterPopup.leadingAnchor constraintEqualToAnchor:self.searchField.trailingAnchor constant:8],
-        [self.filterPopup.centerYAnchor constraintEqualToAnchor:row1.centerYAnchor],
-        [self.filterPopup.widthAnchor constraintGreaterThanOrEqualToConstant:100],
-
-        [self.enginePopup.leadingAnchor constraintEqualToAnchor:self.filterPopup.trailingAnchor constant:6],
-        [self.enginePopup.centerYAnchor constraintEqualToAnchor:row1.centerYAnchor],
-
-        [self.speakerDetectionCheckbox.leadingAnchor constraintEqualToAnchor:self.enginePopup.trailingAnchor constant:6],
-        [self.speakerDetectionCheckbox.centerYAnchor constraintEqualToAnchor:row1.centerYAnchor],
-
-        [self.refreshButton.leadingAnchor constraintEqualToAnchor:self.speakerDetectionCheckbox.trailingAnchor constant:6],
-        [self.refreshButton.trailingAnchor constraintEqualToAnchor:row1.trailingAnchor],
-        [self.refreshButton.centerYAnchor constraintEqualToAnchor:row1.centerYAnchor],
-
-        [self.searchField.trailingAnchor constraintEqualToAnchor:self.filterPopup.leadingAnchor constant:-8],
+        [header.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [header.heightAnchor constraintEqualToConstant:32],
+        [summary.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
+        [summary.heightAnchor constraintEqualToConstant:22],
+        [search.topAnchor constraintEqualToAnchor:summary.bottomAnchor constant:16],
+        [search.heightAnchor constraintEqualToConstant:28],
+        [silence.topAnchor constraintEqualToAnchor:search.bottomAnchor constant:12],
+        [silence.heightAnchor constraintEqualToConstant:28],
+        [self.progressBar.topAnchor constraintEqualToAnchor:silence.bottomAnchor constant:10],
+        [self.progressBar.heightAnchor constraintEqualToConstant:3],
+        [self.scrollView.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:5],
+        [selection.topAnchor constraintEqualToAnchor:self.scrollView.bottomAnchor constant:12],
+        [selection.heightAnchor constraintEqualToConstant:28],
+        [status.topAnchor constraintEqualToAnchor:selection.bottomAnchor constant:6],
+        [status.heightAnchor constraintEqualToConstant:18],
+        [status.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
     ]];
-
-    // Silence controls form a complete chain, including the settings button.
-    [NSLayoutConstraint activateConstraints:@[
-        [row2.topAnchor constraintEqualToAnchor:row1.bottomAnchor constant:6],
-        [row2.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [row2.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [row2.heightAnchor constraintEqualToConstant:28],
-        [self.silencePresetPopup.leadingAnchor constraintEqualToAnchor:row2.leadingAnchor],
-        [self.silencePresetPopup.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-        [self.silenceSettingsButton.leadingAnchor constraintEqualToAnchor:self.silencePresetPopup.trailingAnchor constant:8],
-        [self.silenceSettingsButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-        [self.detectSilencesButton.leadingAnchor constraintEqualToAnchor:self.silenceSettingsButton.trailingAnchor constant:8],
-        [self.detectSilencesButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-        [self.deleteSilencesButton.leadingAnchor constraintEqualToAnchor:self.detectSilencesButton.trailingAnchor constant:8],
-        [self.deleteSilencesButton.centerYAnchor constraintEqualToAnchor:row2.centerYAnchor],
-        [self.deleteSilencesButton.trailingAnchor constraintLessThanOrEqualToAnchor:row2.trailingAnchor],
-
-        [row3.topAnchor constraintEqualToAnchor:row2.bottomAnchor constant:4],
-        [row3.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [row3.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [row3.heightAnchor constraintEqualToConstant:24],
-        [self.deleteResultsButton.leadingAnchor constraintEqualToAnchor:row3.leadingAnchor],
-        [self.deleteResultsButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.deleteResultsButton.trailingAnchor constant:8],
-        [self.statusLabel.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-        [self.spinner.leadingAnchor constraintEqualToAnchor:self.statusLabel.trailingAnchor constant:4],
-        [self.spinner.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-        [self.spinner.widthAnchor constraintEqualToConstant:16],
-        [self.spinner.heightAnchor constraintEqualToConstant:16],
-        [self.spinner.trailingAnchor constraintLessThanOrEqualToAnchor:self.resultCountLabel.leadingAnchor constant:-8],
-        [self.nextResultButton.trailingAnchor constraintEqualToAnchor:row3.trailingAnchor],
-        [self.nextResultButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-        [self.nextResultButton.widthAnchor constraintEqualToConstant:24],
-        [self.prevResultButton.trailingAnchor constraintEqualToAnchor:self.nextResultButton.leadingAnchor constant:-2],
-        [self.prevResultButton.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-        [self.prevResultButton.widthAnchor constraintEqualToConstant:24],
-        [self.resultCountLabel.trailingAnchor constraintEqualToAnchor:self.prevResultButton.leadingAnchor constant:-6],
-        [self.resultCountLabel.centerYAnchor constraintEqualToAnchor:row3.centerYAnchor],
-    ]];
-
-    // Progress bar (full width, thin, between toolbar and scroll view)
-    [NSLayoutConstraint activateConstraints:@[
-        [self.progressBar.topAnchor constraintEqualToAnchor:row3.bottomAnchor constant:6],
-        [self.progressBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [self.progressBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [self.progressBar.heightAnchor constraintEqualToConstant:4],
-    ]];
-
-    // Scroll view
-    [NSLayoutConstraint activateConstraints:@[
-        [self.scrollView.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:4],
-        [self.scrollView.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [self.scrollView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [self.scrollView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-    ]];
+    [self rebuildTextView];
+    [self updateSearchResultsUI];
+    [self updateSelectionUI];
 }
 
 #pragma mark - Panel Visibility
@@ -1780,13 +1604,124 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     SpliceKit_log(@"[Transcript] Transcript cleared");
 }
 
+#pragma mark - Selection and Navigation
+
+- (BOOL)editorBusy {
+    return self.wordEditRunning || self.audioSilenceMutationRunning || self.audioSilenceDetectionRunning ||
+        self.status == SpliceKitTranscriptStatusTranscribing;
+}
+
+- (void)updateSelectionUI {
+    if (!self.textView || self.suppressTextViewCallbacks) return;
+    NSRange selected = self.textView.selectedRange;
+    NSRange words = [self selectedWordRange];
+    double start = INFINITY, end = 0;
+    NSUInteger pauses = 0;
+    BOOL confirmed = YES;
+    @synchronized (self.mutableWords) {
+        if (words.length && NSMaxRange(words) <= self.mutableWords.count) {
+            start = self.mutableWords[words.location].startTime;
+            end = self.mutableWords[NSMaxRange(words) - 1].endTime;
+        }
+    }
+    if (!words.length) {
+        for (SpliceKitTranscriptSilence *pause in self.mutableSilences) {
+            if (NSIntersectionRange(selected, pause.textRange).length == 0) continue;
+            pauses++;
+            start = MIN(start, pause.startTime);
+            end = MAX(end, pause.endTime);
+            confirmed &= SpliceKitTranscriptSilenceIsConfirmed(pause);
+        }
+    }
+    BOOL hasSelection = words.length > 0 || pauses > 0;
+    BOOL busy = [self editorBusy];
+    self.seekSelectionButton.enabled = hasSelection && !busy;
+    self.removeSelectionButton.enabled = hasSelection && confirmed && !busy;
+    if (hasSelection) {
+        NSString *count = words.length ? [NSString stringWithFormat:@"%lu word%@", (unsigned long)words.length, words.length == 1 ? @"" : @"s"]
+            : [NSString stringWithFormat:@"%lu pause%@", (unsigned long)pauses, pauses == 1 ? @"" : @"s"];
+        self.selectionLabel.stringValue = [NSString stringWithFormat:@"%@ · %.2fs%@", count, MAX(0, end - start), confirmed ? @" selected" : @" · analyze audio first"];
+        self.selectionLabel.toolTip = [NSString stringWithFormat:@"%@ – %@", SpliceKitTranscript_timecodeFromSeconds(start, self.frameRate), SpliceKitTranscript_timecodeFromSeconds(end, self.frameRate)];
+    } else {
+        self.selectionLabel.stringValue = @"Click to seek · Select to cut · Drag selected words to move";
+        self.selectionLabel.toolTip = nil;
+    }
+    self.summaryLabel.stringValue = self.mutableWords.count ? [NSString stringWithFormat:@"%lu words · %lu pauses", (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count] : @"Turn spoken words into a precise edit.";
+    self.refreshButton.enabled = !busy;
+    self.enginePopup.enabled = !busy;
+    self.detectSilencesButton.enabled = !busy;
+    self.silencePresetPopup.enabled = !busy;
+    self.silenceSettingsButton.enabled = !busy;
+}
+
+- (void)textViewDidChangeSelection:(NSNotification *)notification {
+    if (notification.object == self.textView) [self updateSelectionUI];
+}
+
+- (void)seekSelectionClicked:(id)sender {
+    if ([self editorBusy]) return;
+    NSRange words = [self selectedWordRange];
+    if (words.length && words.location < self.mutableWords.count) {
+        [self setPlayheadToTime:self.mutableWords[words.location].startTime];
+    } else {
+        for (SpliceKitTranscriptSilence *pause in self.mutableSilences) {
+            if (NSIntersectionRange(self.textView.selectedRange, pause.textRange).length) {
+                [self setPlayheadToTime:pause.startTime];
+                break;
+            }
+        }
+    }
+    [self.panel makeFirstResponder:self.textView];
+}
+
+- (void)removeSelectionClicked:(id)sender { [self handleDeleteKeyInTextView]; }
+
+- (void)followPlayheadChanged:(id)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:self.followPlayheadButton.state == NSControlStateValueOn forKey:@"SpliceKitTranscriptFollowPlayhead"];
+    if (self.searchResultRanges.count == 0 && self.lastPlayheadHighlightRange.location != NSNotFound &&
+        NSMaxRange(self.lastPlayheadHighlightRange) <= self.textView.textStorage.length) {
+        [self.textView.textStorage removeAttribute:NSBackgroundColorAttributeName range:self.lastPlayheadHighlightRange];
+    }
+    self.lastPlayheadHighlightRange = NSMakeRange(NSNotFound, 0);
+    [self playheadTimerFired:nil];
+}
+
+- (void)performTransportAction:(NSString *)selectorName {
+    // Route to FCP's editor without making its window key or forwarding events.
+    SEL action = NSSelectorFromString(selectorName);
+    id target = [NSApp targetForAction:action to:nil from:self];
+    if (!target || ![NSApp sendAction:action to:target from:self]) NSBeep();
+}
+
+- (void)clearSearch {
+    self.searchField.stringValue = @"";
+    self.currentSearchQuery = @"";
+    self.currentFilter = @"all";
+    [self.filterPopup selectItemAtIndex:0];
+    [self performSearchHighlighting];
+    [self.panel makeFirstResponder:self.textView];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)fieldEditor doCommandBySelector:(SEL)selector {
+    if (control != self.searchField) return NO;
+    if (selector == @selector(insertNewline:)) {
+        if (NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) [self prevResultClicked:nil];
+        else [self nextResultClicked:nil];
+        return YES;
+    }
+    if (selector == @selector(cancelOperation:)) { [self clearSearch]; return YES; }
+    return NO;
+}
+
 #pragma mark - Button Actions
 
 - (void)refreshClicked:(id)sender {
+    if (self.wordEditRunning) return;
     [self transcribeTimeline];
 }
 
 - (void)engineChanged:(id)sender {
+    if (self.wordEditRunning) return;
     NSString *selected = self.enginePopup.titleOfSelectedItem;
     if ([selected isEqualToString:@"Apple Speech"]) {
         self.engine = SpliceKitTranscriptEngineAppleSpeech;
@@ -1855,48 +1790,38 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     } else {
         self.currentFilter = @"all";
     }
-    [self rebuildTextView];
     [self performSearchHighlighting];
 }
 
 - (void)deleteResultsClicked:(id)sender {
-    if (self.searchResultRanges.count == 0) return;
-
-    // If filter is pauses, delete all silences
-    if ([self.currentFilter isEqualToString:@"pauses"]) {
-        [self deleteSilencesClicked:sender];
-        return;
-    }
-
-    // Delete selected search result words
-    // Collect word indices from search results (reverse order for safe deletion)
-    NSMutableArray<NSNumber *> *wordIndicesToDelete = [NSMutableArray array];
-    @synchronized (self.mutableWords) {
-        for (NSValue *rangeVal in self.searchResultRanges) {
-            NSRange range = rangeVal.rangeValue;
-            for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                NSRange intersection = NSIntersectionRange(range, word.textRange);
-                if (intersection.length > 0) {
-                    [wordIndicesToDelete addObject:@(word.wordIndex)];
-                }
-            }
+    if ([self editorBusy] || self.searchResultRanges.count == 0) return;
+    if ([self.currentFilter isEqualToString:@"pauses"]) { [self deleteSilencesClicked:sender]; return; }
+    NSMutableIndexSet *indices = [NSMutableIndexSet indexSet];
+    for (NSValue *value in self.searchResultRanges) {
+        for (SpliceKitTranscriptWord *word in self.mutableWords) {
+            if (NSIntersectionRange(value.rangeValue, word.textRange).length) [indices addIndex:word.wordIndex];
         }
     }
-
-    if (wordIndicesToDelete.count == 0) return;
-
-    // Sort descending so we delete from end first
-    [wordIndicesToDelete sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-        return [b compare:a];
-    }];
-
-    [self updateStatusUI:@"Deleting search results..."];
+    if (!indices.count) return;
+    self.wordEditRunning = YES;
+    [self updateSelectionUI];
+    [self updateSearchResultsUI];
+    [self updateStatusUI:@"Removing matching words…"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (NSNumber *idx in wordIndicesToDelete) {
-            [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
-        }
+        __block NSString *failure = nil;
+        __block NSUInteger removed = 0;
+        [indices enumerateIndexesWithOptions:NSEnumerationReverse usingBlock:^(NSUInteger index, BOOL *stop) {
+            // Keep each cut within its original word/clip, even across edit points.
+            NSDictionary *result = [self deleteWordsFromIndex:index count:1];
+            if (result[@"error"]) { failure = result[@"error"]; *stop = YES; }
+            else removed++;
+        }];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateStatusUI:@"Deleted search results"];
+            self.wordEditRunning = NO;
+            [self updateStatusUI:failure ? [NSString stringWithFormat:@"Removed %lu words; stopped: %@", (unsigned long)removed, failure]
+                : [NSString stringWithFormat:@"Removed %lu matching words", (unsigned long)removed]];
+            [self updateSelectionUI];
+            [self performSearchHighlighting];
         });
     });
 }
@@ -1981,11 +1906,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)detectSilencesClicked:(id)sender {
+    if (self.wordEditRunning) return;
     if (self.audioSilenceDetectionRunning) return;
     [self detectAudioSilencesWithCompletion:nil];
 }
 
 - (void)deleteSilencesClicked:(id)sender {
+    if (self.wordEditRunning) return;
     if (self.audioSilenceDetectionRunning || self.audioSilenceMutationRunning) {
         [self updateStatusUI:@"Silence analysis or removal is already running."];
         NSBeep();
@@ -2067,7 +1994,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return;
     }
 
-    // Clear previous search highlighting
+    // Search owns the highlight layer until it is cleared.
+    self.lastPlayheadHighlightRange = NSMakeRange(NSNotFound, 0);
     self.suppressTextViewCallbacks = YES;
     [storage removeAttribute:NSBackgroundColorAttributeName range:fullRange];
 
@@ -2107,6 +2035,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             NSRange foundRange = [text rangeOfString:query options:options range:searchRange];
             if (foundRange.location == NSNotFound) break;
 
+            __block BOOL spokenText = YES;
+            [storage enumerateAttribute:FCPAttrItemType inRange:foundRange options:0 usingBlock:^(id type, NSRange range, BOOL *stop) {
+                if (![type isEqualToString:@"word"]) { spokenText = NO; *stop = YES; }
+            }];
+            if (!spokenText) {
+                searchRange.location = NSMaxRange(foundRange);
+                searchRange.length = text.length - searchRange.location;
+                continue;
+            }
             [self.searchResultRanges addObject:[NSValue valueWithRange:foundRange]];
             [storage addAttribute:NSBackgroundColorAttributeName
                             value:[NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.4]
@@ -2155,8 +2092,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     self.suppressTextViewCallbacks = NO;
 
-    // Scroll to visible
+    [self.textView setSelectedRange:range];
     [self.textView scrollRangeToVisible:range];
+    [self updateSelectionUI];
 
     [self updateSearchResultsUI];
 }
@@ -2169,13 +2107,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 (long)(self.currentSearchIndex + 1), (unsigned long)total];
             self.prevResultButton.enabled = YES;
             self.nextResultButton.enabled = YES;
-            self.deleteResultsButton.enabled = YES;
+            self.deleteResultsButton.enabled = ![self editorBusy];
         } else {
-            self.resultCountLabel.stringValue = @"";
+            BOOL searching = self.currentSearchQuery.length > 0 || ![self.currentFilter isEqualToString:@"all"];
+            self.resultCountLabel.stringValue = searching ? @"No matches" : @"";
             self.prevResultButton.enabled = NO;
             self.nextResultButton.enabled = NO;
-            self.deleteResultsButton.enabled = (self.currentSearchQuery.length > 0 ||
-                                                ![self.currentFilter isEqualToString:@"all"]);
+            self.deleteResultsButton.enabled = NO;
         }
     });
 }
@@ -5468,6 +5406,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 #pragma mark - Text View Display
 
 - (void)rebuildTextView {
+    NSPoint previousScroll = self.scrollView.contentView.bounds.origin;
     self.suppressTextViewCallbacks = YES;
     self.lastPlayheadHighlightRange = NSMakeRange(NSNotFound, 0);
 
@@ -5482,13 +5421,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSColor *silenceBgColor = [NSColor colorWithCalibratedWhite:0.3 alpha:1.0];
     NSColor *silenceFgColor = [NSColor colorWithCalibratedWhite:0.55 alpha:1.0];
 
-    NSFont *normalFont = [NSFont systemFontOfSize:15];
+    NSFont *normalFont = [NSFont systemFontOfSize:16];
+    NSMutableParagraphStyle *bodyStyle = [[NSMutableParagraphStyle alloc] init];
+    bodyStyle.lineSpacing = 5;
+    bodyStyle.paragraphSpacing = 8;
     NSFont *headerSpeakerFont = [NSFont boldSystemFontOfSize:13];
     NSFont *headerTimeFont = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     NSFont *silenceFont = [NSFont boldSystemFontOfSize:13];
 
     NSDictionary *normalAttrs = @{
         NSFontAttributeName: normalFont,
+        NSParagraphStyleAttributeName: bodyStyle,
         NSForegroundColorAttributeName: normalColor,
         NSCursorAttributeName: [NSCursor IBeamCursor],
         FCPAttrItemType: @"word",
@@ -5496,6 +5439,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     NSDictionary *lowConfAttrs = @{
         NSFontAttributeName: normalFont,
+        NSParagraphStyleAttributeName: bodyStyle,
         NSForegroundColorAttributeName: lowConfColor,
         NSCursorAttributeName: [NSCursor IBeamCursor],
         FCPAttrItemType: @"word",
@@ -5554,9 +5498,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     @synchronized (self.mutableWords) {
         if (self.mutableWords.count == 0) {
+            if (attrStr.length == 0) {
+                [attrStr appendAttributedString:[[NSAttributedString alloc] initWithString:
+                    @"Your next edit starts here.\n\nTranscribe your timeline to select and edit spoken words.\n\nClick a word to hear it in context. Select a passage to see its duration and remove it from the timeline.\n\nJust tightening pauses? Choose Find pauses above — no transcript needed."
+                    attributes:@{NSFontAttributeName: normalFont, NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
+                                 NSParagraphStyleAttributeName: bodyStyle, FCPAttrItemType: @"instructions"}]];
+            }
             [self.textView.textStorage setAttributedString:attrStr];
             self.fullText = attrStr.string;
             self.suppressTextViewCallbacks = NO;
+            [self updateSelectionUI];
+            [self performSearchHighlighting];
             return;
         }
 
@@ -5571,11 +5523,19 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
             if (i == 0) {
                 newSegment = YES;
-            } else if (![word.speaker isEqualToString:currentSpeaker]) {
+            } else if (![(word.speaker ?: @"Unknown") isEqualToString:currentSpeaker]) {
                 // Break on speaker change
                 newSegment = YES;
             }
 
+            if (!newSegment && currentSegment) {
+                SpliceKitTranscriptWord *previous = self.mutableWords[i - 1];
+                NSUInteger length = i - [currentSegment[@"startWordIndex"] unsignedIntegerValue];
+                BOOL sentenceEnd = [previous.text rangeOfCharacterFromSet:
+                    [NSCharacterSet characterSetWithCharactersInString:@".!?。！？"] options:NSBackwardsSearch].location != NSNotFound;
+                newSegment = word.startTime - previous.endTime >= 1.5 || length >= 55 ||
+                    (length >= 20 && sentenceEnd);
+            }
             if (newSegment) {
                 currentSegment = [NSMutableDictionary dictionaryWithDictionary:@{
                     @"speaker": word.speaker ?: @"Unknown",
@@ -5583,7 +5543,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                     @"startTime": @(word.startTime),
                 }];
                 [segments addObject:currentSegment];
-                currentSpeaker = word.speaker;
+                currentSpeaker = word.speaker ?: @"Unknown";
             }
 
             currentSegment[@"endWordIndex"] = @(i);
@@ -5721,6 +5681,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     }
 
     self.suppressTextViewCallbacks = NO;
+    [self.textView setSelectedRange:NSMakeRange(0, 0)];
+    [self.textView.layoutManager ensureLayoutForTextContainer:self.textView.textContainer];
+    CGFloat maxY = MAX(0, self.textView.bounds.size.height - self.scrollView.contentView.bounds.size.height);
+    [self.scrollView.contentView scrollToPoint:NSMakePoint(0, MIN(previousScroll.y, maxY))];
+    [self.scrollView reflectScrolledClipView:self.scrollView.contentView];
+    [self updateSelectionUI];
 
     // Re-apply search highlighting if active
     if (self.currentSearchQuery.length > 0 || ![self.currentFilter isEqualToString:@"all"]) {
@@ -5745,8 +5711,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                       (unsigned long)word.wordIndex, word.text, word.startTime);
 
         [self setPlayheadToTime:word.startTime];
-        [self highlightWordRange:NSMakeRange(word.wordIndex, 1)
-                           color:[NSColor selectedTextBackgroundColor]];
+        [self updatePlayheadHighlight:word.startTime];
 
     } else if ([itemType isEqualToString:@"speakerLabel"]) {
         NSString *currentName = attrs[FCPAttrSpeakerName];
@@ -5899,6 +5864,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 #pragma mark - Delete Words (Text-Based Editing)
 
 - (void)handleDeleteKeyInTextView {
+    if ([self editorBusy]) { [self updateStatusUI:@"Wait for the current edit or analysis to finish."]; return; }
     NSRange selectedRange = self.textView.selectedRange;
     if (selectedRange.length == 0) {
         NSBeep();
@@ -5992,8 +5958,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     SpliceKit_log(@"[Transcript] Deleting %lu words starting at index %lu",
                   (unsigned long)count, (unsigned long)startIdx);
 
-    NSDictionary *result = [self deleteWordsFromIndex:startIdx count:count];
-    SpliceKit_log(@"[Transcript] Delete result: %@", result);
+    self.wordEditRunning = YES;
+    [self updateSelectionUI];
+    [self updateStatusUI:@"Removing selected words…"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = [self deleteWordsFromIndex:startIdx count:count];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.wordEditRunning = NO;
+            [self updateStatusUI:result[@"error"] ?: [NSString stringWithFormat:@"Removed %lu words from the timeline", (unsigned long)count]];
+            [self updateSelectionUI];
+        });
+    });
 }
 
 #pragma mark - Drag & Drop Word Reordering
@@ -6039,6 +6014,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)handleDropOfWordStart:(NSUInteger)srcStart count:(NSUInteger)srcCount atCharIndex:(NSUInteger)charIdx {
+    if ([self editorBusy] || srcCount == 0) return;
     NSUInteger destWordIdx = [self wordIndexAtCharIndex:charIdx];
 
     if (destWordIdx >= srcStart && destWordIdx <= srcStart + srcCount) {
@@ -6050,11 +6026,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                   (unsigned long)srcStart, (unsigned long)(srcStart + srcCount - 1),
                   (unsigned long)destWordIdx);
 
+    self.wordEditRunning = YES;
+    [self updateSelectionUI];
     [self updateStatusUI:@"Moving clips on timeline..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *result = [self moveWordsFromIndex:srcStart count:srcCount toIndex:destWordIdx];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.wordEditRunning = NO;
             if (result[@"error"]) {
                 [self updateStatusUI:[NSString stringWithFormat:@"Move failed: %@", result[@"error"]]];
                 SpliceKit_log(@"[Transcript] Move error: %@", result[@"error"]);
@@ -6308,6 +6287,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 /// After the timeline edit, we remove the words from the array, re-index, and
 /// resync timestamps from FCP's actual clip positions (since blade changes durations).
 - (NSDictionary *)deleteWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count {
+    if (count == 0) return @{@"error": @"Select at least one word"};
     [self ensurePersistedStateLoaded];
 
     @synchronized (self.mutableWords) {
@@ -6486,6 +6466,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 /// The destination time is adjusted if it's after the source (since cutting
 /// the source shifts everything after it earlier by the source duration).
 - (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex {
+    if (count == 0) return @{@"error": @"Select at least one word"};
     [self ensurePersistedStateLoaded];
 
     @synchronized (self.mutableWords) {
@@ -6841,35 +6822,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
         self.lastPlayheadHighlightRange = newRange;
         self.suppressTextViewCallbacks = NO;
-    });
-}
-
-- (void)highlightWordRange:(NSRange)wordRange color:(NSColor *)color {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.mutableWords.count == 0) return;
-        self.suppressTextViewCallbacks = YES;
-
-        NSTextStorage *storage = self.textView.textStorage;
-        NSUInteger end = MIN(wordRange.location + wordRange.length, self.mutableWords.count);
-
-        for (NSUInteger i = wordRange.location; i < end; i++) {
-            SpliceKitTranscriptWord *word = self.mutableWords[i];
-            if (word.textRange.location + word.textRange.length <= storage.length) {
-                [storage addAttribute:NSBackgroundColorAttributeName
-                                value:color
-                                range:word.textRange];
-            }
+        if (newRange.location != NSNotFound && self.followPlayheadButton.state == NSControlStateValueOn &&
+            self.textView.selectedRange.length == 0 && !self.textView.isDragging) {
+            [self.textView scrollRangeToVisible:newRange];
         }
-
-        self.suppressTextViewCallbacks = NO;
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            self.suppressTextViewCallbacks = YES;
-            [storage removeAttribute:NSBackgroundColorAttributeName
-                               range:NSMakeRange(0, storage.length)];
-            self.suppressTextViewCallbacks = NO;
-        });
     });
 }
 
@@ -7066,7 +7022,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (void)updateStatusUI:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.statusLabel.stringValue = message;
+        self.statusLabel.stringValue = message ?: @"";
+        self.statusLabel.toolTip = message;
+        [self updateSelectionUI];
+        [self updateSearchResultsUI];
     });
 }
 

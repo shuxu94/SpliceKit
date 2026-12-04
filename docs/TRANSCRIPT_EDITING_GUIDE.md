@@ -182,7 +182,10 @@ Yes it is working now and the quality is quite good
 - **Speaker headers** show the speaker name and timecode range (HH:MM:SS:FF)
 - **Silence markers** `[...]` appear inline between words where pauses exceed the threshold
 - **Confidence coloring** — low-confidence words are visually distinguished
-- **Playhead highlight** — the current word is highlighted during playback
+- **Playhead highlight** — the current word is highlighted during playback; enable **Follow playhead** to keep it visible. Selecting text pauses following.
+- **Readable paragraphs** — long speaker segments split at sentence boundaries or pauses, with speaker and timecode headers.
+- **Selection bar** — shows the selected word/pause count and duration, with **Go to selection** and **Remove selection** actions.
+- **Dedicated controls** — search and silence removal stay visible above the transcript while the panel resizes.
 
 ### Interaction
 
@@ -194,6 +197,16 @@ Yes it is working now and the quality is quite good
 | Select `[...]` + Delete | Remove the pause from the timeline |
 | Drag selected words | Reorder clips on the timeline |
 | Cmd+F | Focus the search bar |
+| Return / Shift+Return in search | Next / previous match |
+| Cmd+G / Shift+Cmd+G in transcript | Next / previous match |
+| Escape | Clear search and return to the transcript |
+| Space / J / K / L in transcript | Play/pause, reverse, stop, or play forward without leaving the editor |
+
+Selecting text does not alter the transcript or seek playback. Removal cuts the
+corresponding video; it is not a spelling correction. **Remove matches** removes
+each matching word once, even when a query occurs twice inside that word. Search
+excludes speaker headers and timecodes. If a cut fails, the batch stops and reports
+how many words were removed. Word editing controls are disabled while an edit is running.
 
 ---
 
