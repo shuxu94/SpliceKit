@@ -491,3 +491,19 @@ move_transcript_words(start_index=200, count=50, dest_index=0)
 *SpliceKit's transcript panel runs entirely on-device. No audio data is sent
 to external servers. The Parakeet model auto-downloads on first use and runs
 locally via the FluidAudio framework.*
+
+### Verify video playback after editor changes
+
+Unit tests and an advancing playhead do not establish that the viewer is rendering
+new frames. On a paused test project with known moving footage, run:
+
+```sh
+python3 tools/verify_playback.py --start 10 --output /tmp/splicekit-playback-check
+```
+
+Repeat with the transcript editor closed and open. The check plays for three
+seconds, retains three viewer captures and a JSON report, and restores the
+original playhead even when capture fails. It rejects unchanged captures,
+full-window captures, viewer resizing, and stopped playback. Inspect the images;
+a static shot or the end of the project requires a different test interval.
+This check does not verify audio, edit the timeline, or restart Final Cut Pro.
