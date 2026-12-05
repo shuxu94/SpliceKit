@@ -29,7 +29,8 @@ let package = Package(
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
             ],
-            path: "VADSources"
+            path: "VADSources",
+            swiftSettings: [.unsafeFlags(["-parse-as-library"])]
         ),
     ]
 )

@@ -4321,6 +4321,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     task.launchPath = detectorPath;
     task.arguments = @[
         @"vad-analyze", path,
+        // 32 ms observations preserve word edges without treating the older
+        // model's eight-window noisy-OR aggregate as sustained strong speech.
+        @"--fine-vad", @"1",
         @"--threshold", [NSString stringWithFormat:@"%.3f", threshold],
         @"--neg-threshold", @"0.10",
         @"--min-speech-ms", @"50",

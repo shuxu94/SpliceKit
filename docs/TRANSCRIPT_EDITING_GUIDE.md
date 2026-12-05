@@ -258,6 +258,16 @@ and drag, Shift+click, Cmd+A), then:
 The transcript panel shows gaps between words as pause hints. Automatic removal
 requires a separate **Detect Silences** pass over the audio using FFmpeg quiet
 detection and Silero voice activity detection; transcription is not required.
+Voice evidence uses individual 32 ms observations. This avoids treating the
+older 256 ms model's aggregate probability as sustained speech across a quiet
+pause. Strong speech observations remain protected, including short utterances
+that do not meet the broad speech segment's minimum duration. The finer model
+downloads on first use into a separate SpliceKit cache; model or decoding
+failures do not authorize cuts.
+Audio also receives an additional +24 dB speech-protection pass, limited to the
+model's input range. Strong speech observations from either pass stay protected, even when a
+loud transient would prevent whole-file peak normalization from lifting a quiet word.
+This changes only the analysis; the project's audio levels remain unchanged.
 Detector disagreement is preserved unless a sustained quiet pause has strong
 corroboration from a second, deeper energy threshold. This recovers room tone
 that Silero may include in a long speech segment. Successful analysis of an entirely silent

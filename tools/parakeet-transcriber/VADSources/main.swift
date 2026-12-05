@@ -26,6 +26,7 @@ struct Options {
     var maxSpeechSeconds = 1000.0
     var paddingMS = 0.0
     var emitFrames = false
+    var fineVAD = false
 }
 
 func parseOptions() throws -> Options {
@@ -35,7 +36,7 @@ func parseOptions() throws -> Options {
         throw VoiceActivityDetectorError.usage(
             "Usage: voice-activity-detector [vad-analyze] <audio-file> [--threshold N] "
             + "[--neg-threshold N] [--min-speech-ms N] [--min-silence-ms N] "
-            + "[--max-speech-s N] [--pad-ms N] [--emit-frames 0|1]"
+            + "[--max-speech-s N] [--pad-ms N] [--emit-frames 0|1] [--fine-vad 0|1]"
         )
     }
 
@@ -71,12 +72,21 @@ func parseOptions() throws -> Options {
             // Accepted for compatibility with the ground-truth planner. The
             // production helper always uses CPU + Neural Engine.
             break
+        case "--fine-vad":
+            options.fineVAD = value == "1" || value == "true"
         case "--emit-frames":
             options.emitFrames = value == "1" || value == "true"
         default:
             throw VoiceActivityDetectorError.usage("Unknown option: \(flag)")
         }
         index += 2
+    }
+    guard options.threshold.isFinite, options.negativeThreshold.isFinite,
+          options.threshold > 0, options.threshold <= 1,
+          options.negativeThreshold >= 0, options.negativeThreshold <= options.threshold,
+          [options.minSpeechMS, options.minSilenceMS, options.maxSpeechSeconds, options.paddingMS].allSatisfy({ $0.isFinite && $0 >= 0 }),
+          options.maxSpeechSeconds > 0 else {
+        throw VoiceActivityDetectorError.usage("Invalid VAD thresholds or durations")
     }
     return options
 }
@@ -171,47 +181,68 @@ struct VoiceActivityDetector {
         do {
             let options = try parseOptions()
             let samples = try await decodeAudioTo16kMono(path: options.path)
-            let manager = try await VadManager(config: VadConfig(
-                defaultThreshold: options.threshold,
-                debugMode: false,
-                computeUnits: .cpuAndNeuralEngine
-            ))
-            let results = try await manager.process(samples)
-            let config = VadSegmentationConfig(
-                minSpeechDuration: max(0, options.minSpeechMS) / 1000.0,
-                minSilenceDuration: max(0, options.minSilenceMS) / 1000.0,
-                maxSpeechDuration: max(0.001, options.maxSpeechSeconds),
-                speechPadding: max(0, options.paddingMS) / 1000.0,
-                negativeThreshold: options.negativeThreshold,
-                // FluidAudio derives the positive threshold from the negative
-                // threshold plus this offset. Its default offset otherwise
-                // silently forces every preset to 0.25.
-                negativeThresholdOffset: max(0, options.threshold - options.negativeThreshold)
-            )
-            let segments = await manager.segmentSpeech(
-                from: results,
-                totalSamples: samples.count,
-                config: config
-            )
+            let probabilities: [Float]
+            let chunkSize: Int
+            let ranges: [VADTimeRange]
+            if options.fineVAD {
+                let adjustedSamples = try levelAdjustedSpeechSamples(samples)
+                let detector = try await FineVAD.load()
+                let original = try detector.probabilities(samples)
+                let adjusted = try detector.probabilities(adjustedSamples)
+                // A quiet word found by either pass must stay protected.
+                // Gain changes detection only, never the edited audio.
+                probabilities = preservingSpeechEvidence(original, adjusted)
+                chunkSize = FineVAD.chunkSize
+                ranges = segmentFineSpeech(probabilities, sampleCount: samples.count,
+                    threshold: options.threshold, negativeThreshold: options.negativeThreshold,
+                    minSpeech: options.minSpeechMS / 1000, minSilence: options.minSilenceMS / 1000,
+                    maxSpeech: options.maxSpeechSeconds, padding: options.paddingMS / 1000)
+            } else {
+                let manager = try await VadManager(config: VadConfig(
+                    defaultThreshold: options.threshold,
+                    debugMode: false,
+                    computeUnits: .cpuAndNeuralEngine
+                ))
+                let results = try await manager.process(samples)
+                let config = VadSegmentationConfig(
+                    minSpeechDuration: max(0, options.minSpeechMS) / 1000.0,
+                    minSilenceDuration: max(0, options.minSilenceMS) / 1000.0,
+                    maxSpeechDuration: max(0.001, options.maxSpeechSeconds),
+                    speechPadding: max(0, options.paddingMS) / 1000.0,
+                    negativeThreshold: options.negativeThreshold,
+                    // FluidAudio derives the positive threshold from the negative
+                    // threshold plus this offset. Its default offset otherwise
+                    // silently forces every preset to 0.25.
+                    negativeThresholdOffset: max(0, options.threshold - options.negativeThreshold)
+                )
+                let segments = await manager.segmentSpeech(
+                    from: results,
+                    totalSamples: samples.count,
+                    config: config
+                )
+                probabilities = results.map { $0.probability }
+                chunkSize = VadManager.chunkSize
+                ranges = segments.map { VADTimeRange(start: $0.startTime, end: $0.endTime) }
+            }
             let seconds = Double(samples.count) / Double(VadManager.sampleRate)
             if options.emitFrames {
-                for (index, result) in results.enumerated() {
-                    let start = Double(index * VadManager.chunkSize) / Double(VadManager.sampleRate)
-                    let end = min(seconds, start + Double(VadManager.chunkSize) / Double(VadManager.sampleRate))
-                    print("VAD_FRAME start=\(String(format: "%.6f", start)) end=\(String(format: "%.6f", end)) probability=\(String(format: "%.6f", result.probability))")
+                for (index, probability) in probabilities.enumerated() {
+                    let start = Double(index * chunkSize) / Double(VadManager.sampleRate)
+                    let end = min(seconds, start + Double(chunkSize) / Double(VadManager.sampleRate))
+                    print("VAD_FRAME start=\(String(format: "%.6f", start)) end=\(String(format: "%.6f", end)) probability=\(String(format: "%.6f", probability))")
                 }
             }
-            print("VAD_SUMMARY count=\(segments.count) audio_seconds=\(String(format: "%.6f", seconds))")
-            let core = clearSpeechRanges(probabilities: results.map { $0.probability },
+            print("VAD_SUMMARY count=\(ranges.count) audio_seconds=\(String(format: "%.6f", seconds))")
+            let core = clearSpeechRanges(probabilities: probabilities,
                                         sampleCount: samples.count, sampleRate: VadManager.sampleRate,
-                                        chunkSize: VadManager.chunkSize, threshold: options.threshold)
+                                        chunkSize: chunkSize, threshold: options.threshold)
             print("VAD_CORE_SUMMARY count=\(core.count)")
             for (index, range) in core.enumerated() {
                 print("VAD_CORE index=\(index + 1) start=\(String(format: "%.6f", range.start)) end=\(String(format: "%.6f", range.end))")
             }
-            for (index, segment) in segments.enumerated() {
-                print("VAD_SEGMENT index=\(index + 1) start=\(String(format: "%.6f", segment.startTime)) "
-                    + "end=\(String(format: "%.6f", segment.endTime))")
+            for (index, segment) in ranges.enumerated() {
+                print("VAD_SEGMENT index=\(index + 1) start=\(String(format: "%.6f", segment.start)) "
+                    + "end=\(String(format: "%.6f", segment.end))")
             }
         } catch {
             fputs("ERROR: \(error.localizedDescription)\n", stderr)
