@@ -3415,6 +3415,9 @@ static void SpliceKit_appDidLaunch(void) {
 
     // Swizzle J/L to use configurable speed ladders
     SpliceKit_installPlaybackSpeedSwizzle();
+    SpliceKit_safeInstall("ViewerRecovery", ^{
+        SpliceKit_installViewerRecovery();
+    });
 
     // Rebuild FCP's hidden Debug pane + Debug menu bar (Apple strips the NIB
     // and leaves the menu unassigned in release builds; we reconstruct both).

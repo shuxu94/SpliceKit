@@ -78,6 +78,7 @@ BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void));
 // Returns the original IMP, or NULL if the method wasn't found.
 IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl);
 BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector);
+void SpliceKit_installViewerRecovery(void);
 
 #pragma mark - Object Handle System
 
