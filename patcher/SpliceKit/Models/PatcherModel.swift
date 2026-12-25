@@ -7,6 +7,11 @@ import AppKit
 import UniformTypeIdentifiers
 import Darwin
 
+private func fcpBinary(_ app: String) -> String {
+    let trial = Bundle(path: app)?.bundleIdentifier == "com.apple.FinalCutTrial"
+    return app + "/Contents/MacOS/" + (trial ? "Final Cut Pro Trial" : "Final Cut Pro")
+}
+
 private func splicekitNormalizedPath(_ path: String) -> String {
     URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
 }
@@ -134,6 +139,8 @@ class PatcherModel: ObservableObject {
     static let standardApp = "/Applications/Final Cut Pro.app"
     static let creatorStudioApp = "/Applications/Final Cut Pro Creator Studio.app"
 
+    static let trialApp = "/Applications/Final Cut Pro Trial.app"
+
     @Published var sourceApp: String   // path to the stock FCP.app
     let destDir: String                // ~/Applications/SpliceKit/
     var moddedApp: String { destDir + "/" + (sourceApp as NSString).lastPathComponent }
@@ -142,12 +149,15 @@ class PatcherModel: ObservableObject {
     /// Which FCP editions are installed (standard, Creator Studio, or auto-discovered)
     var availableEditions: [(label: String, path: String)] {
         var editions: [(String, String)] = []
-        let knownPaths: Set<String> = [Self.standardApp, Self.creatorStudioApp]
+        let knownPaths: Set<String> = [Self.standardApp, Self.creatorStudioApp, Self.trialApp]
         if FileManager.default.fileExists(atPath: Self.standardApp) {
             editions.append(("Final Cut Pro", Self.standardApp))
         }
         if FileManager.default.fileExists(atPath: Self.creatorStudioApp) {
             editions.append(("Final Cut Pro Creator Studio", Self.creatorStudioApp))
+        }
+        if FileManager.default.fileExists(atPath: Self.trialApp) {
+            editions.append(("Final Cut Pro Trial", Self.trialApp))
         }
         // Include user-browsed or auto-discovered path if not already listed
         if !knownPaths.contains(sourceApp) && FileManager.default.fileExists(atPath: sourceApp + "/Contents/Info.plist") {
@@ -234,6 +244,8 @@ class PatcherModel: ObservableObject {
             sourceApp = Self.standardApp
         } else if fm.fileExists(atPath: Self.creatorStudioApp) {
             sourceApp = Self.creatorStudioApp
+        } else if fm.fileExists(atPath: Self.trialApp) {
+            sourceApp = Self.trialApp
         } else {
             sourceApp = Self.standardApp
         }
@@ -412,7 +424,7 @@ class PatcherModel: ObservableObject {
     func checkStatus() {
         defer { syncModdedFCPRunningState() }
 
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
+        let binary = fcpBinary(moddedApp)
         let installedFramework = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
 
         // Read stock FCP version (also shown on the welcome panel)
@@ -443,6 +455,11 @@ class PatcherModel: ObservableObject {
         // Q2a: Has stock FCP been updated since the modded copy was made?
         if !stockFcpVersion.isEmpty && !moddedVer.isEmpty && stockFcpVersion != moddedVer {
             status = .fcpUpdateAvailable
+            return
+        }
+
+        if BNNSCompatibility.needsUpdate(moddedApp) {
+            status = .updateAvailable
             return
         }
 
@@ -658,7 +675,7 @@ class PatcherModel: ObservableObject {
     func launch() {
         guard canLaunchFCP else { return }
 
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
+        let binary = fcpBinary(moddedApp)
 
         // Pre-flight existence check. canLaunchFCP only inspects patcher state
         // (not patching, not launching, not running) — it does not verify the
@@ -997,7 +1014,7 @@ class PatcherModel: ObservableObject {
 
         // Step 5: Patch the Mach-O binary so dyld loads SpliceKit on launch
         await setStepAsync(.injectDylib)
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
+        let binary = fcpBinary(moddedApp)
         let alreadyInjected = shell("otool -L '\(binary)' 2>/dev/null | grep '@rpath/SpliceKit'")
         if alreadyInjected.isEmpty {
             let insertDylib = try await ensureInsertDylibTool(repoDir: repoDir)
@@ -1023,11 +1040,14 @@ class PatcherModel: ObservableObject {
         }
         await completeStepAsync(.injectDylib)
 
-        // Step 6: Re-sign the wrapper and SpliceKit.framework only.
-        // Apple frameworks keep their original signatures to avoid integrity check failures.
+        // Step 6: Re-sign the wrapper and modified frameworks.
+        // Unmodified Apple frameworks keep their original signatures.
         await setStepAsync(.signApp)
         guard !splicekitTargetFCPIsRunning(moddedApp) else {
             throw PatchError.msg("Final Cut Pro started during patching; refusing to sign a live application.")
+        }
+        if try BNNSCompatibility.apply(moddedApp) {
+            await logAsync("Made the legacy Trial 11.1 BNNS graph import optional")
         }
         var signIdentity = preferredSigningIdentity() ?? "-"
         if signIdentity == "-" {
@@ -1103,11 +1123,11 @@ class PatcherModel: ObservableObject {
             await logAsync("Applied signature: \(signIdentity)")
         }
 
-        let verify = shell("codesign --verify --verbose '\(moddedApp)' 2>&1")
-        if verify.contains("valid") || verify.contains("satisfies") {
+        let verify = shellResult("codesign --verify --verbose '\(moddedApp)' 2>&1")
+        if verify.status == 0 {
             await logAsync("Signature verified")
         } else {
-            await logAsync("Signature note: \(verify)")
+            await logAsync("Signature note: \(verify.output)")
         }
         await completeStepAsync(.signApp)
 
@@ -1135,7 +1155,7 @@ class PatcherModel: ObservableObject {
         await logAsync("Signing identity used: \(signIdentity)")
 
         // Verify load command injection
-        let otoolOut = shell("otool -L '\(moddedApp)/Contents/MacOS/Final Cut Pro' 2>&1 | grep -i splice")
+        let otoolOut = shell("otool -L \(shellQuote(fcpBinary(moddedApp))) 2>&1 | grep -i splice")
         if otoolOut.isEmpty {
             await logAsync("WARNING: SpliceKit load command NOT found in binary (dylib will NOT load)")
         } else {
@@ -1290,6 +1310,9 @@ class PatcherModel: ObservableObject {
         guard !splicekitTargetFCPIsRunning(moddedApp) else {
             throw PatchError.msg("Final Cut Pro started during the update; refusing to sign a live application.")
         }
+        if try BNNSCompatibility.apply(moddedApp) {
+            await logAsync("Made the legacy Trial 11.1 BNNS graph import optional")
+        }
         var signIdentity = preferredSigningIdentity() ?? "-"
         if signIdentity == "-" {
             await logAsync("No local codesigning identity found; using ad-hoc signature (higher risk of macOS launch/security blocks)")
@@ -1360,11 +1383,11 @@ class PatcherModel: ObservableObject {
             await logAsync("Applied signature: \(signIdentity)")
         }
 
-        let verify = shell("codesign --verify --verbose '\(moddedApp)' 2>&1")
-        if verify.contains("valid") || verify.contains("satisfies") {
+        let verify = shellResult("codesign --verify --verbose '\(moddedApp)' 2>&1")
+        if verify.status == 0 {
             await logAsync("Signature verified")
         } else {
-            await logAsync("Signature note: \(verify)")
+            await logAsync("Signature note: \(verify.output)")
         }
         await completeStepAsync(.signApp)
 
@@ -1383,7 +1406,7 @@ class PatcherModel: ObservableObject {
         await logAsync("SpliceKit patcher: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
         await logAsync("Signing identity used: \(signIdentity)")
 
-        let otoolOut = shell("otool -L '\(moddedApp)/Contents/MacOS/Final Cut Pro' 2>&1 | grep -i splice")
+        let otoolOut = shell("otool -L \(shellQuote(fcpBinary(moddedApp))) 2>&1 | grep -i splice")
         if otoolOut.isEmpty {
             await logAsync("WARNING: SpliceKit load command NOT found in binary")
         } else {
