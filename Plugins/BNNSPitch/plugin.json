@@ -1,0 +1,7 @@
+{
+  "id": "com.splicekit.bnns-pitch",
+  "name": "Trial 11.1 BNNS Pitch",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "entry": { "native": "BNNSPitch.dylib" }
+}
