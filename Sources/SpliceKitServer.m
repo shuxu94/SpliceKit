@@ -13,6 +13,7 @@
 //
 
 #import "SpliceKit.h"
+#import "SpliceKitBNNS.h"
 #import "SpliceKitSentry.h"
 #import "SpliceKitLogPanel.h"
 #import "SpliceKitTranscriptPanel.h"
@@ -27958,6 +27959,8 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     // system.* namespace
     if ([method isEqualToString:@"system.version"]) {
         result = SpliceKit_handleSystemVersion(params);
+    } else if ([method isEqualToString:@"system.bnnsGraphSize"]) {
+        result = SpliceKit_bnnsGraphSize(NSBundle.mainBundle.bundleURL, params);
     } else if ([method isEqualToString:@"system.getClasses"]) {
         result = SpliceKit_handleSystemGetClasses(params);
     } else if ([method isEqualToString:@"system.getMethods"]) {

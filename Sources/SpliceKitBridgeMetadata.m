@@ -38,6 +38,7 @@ static void SpliceKit_initBuiltinMetadata(void) {
     dispatch_once(&once, ^{
         sBuiltinMetadata = @{
             // system.*
+            @"system.bnnsGraphSize": meta(@"safe", @"Compile a bundled MAMachineLearning model and report its BNNS graph size in bytes."),
             @"system.version": meta(@"safe", @"SpliceKit + FCP version info."),
             @"system.getClasses": meta(@"safe", @"Enumerate ObjC classes in the process."),
             @"system.getMethods": meta(@"safe", @"List methods on a class."),
